@@ -1,5 +1,13 @@
 # DEVLOG — 赛题一：科研 PDF 文档解析 Skill
 
+## 2026-12-14｜v2.2：跨栏邮箱断块、竖排单字戳、编号去重与密集数字分列
+- 新增 4 项跨版式共性修复（[parse_scientific_pdf.py](scripts/parse_scientific_pdf.py)）：
+  1. `_pdfplumber_extract_words_adaptive` 透传 `upright` 标志并由 `WordBox.rotation` → `TextLine.rotation` → `TextBlock.rotation` 传递，自动识别并过滤 `A`/`2`/`]` 等竖排单字符 arXiv 侧边戳（禁止竖排与正立文本跨行粘连）；
+  2. `_group_words_to_blocks` 在合并文本行前检测下方长行是否横跨 `>= 2` 个并列窄块或大幅向左越界，禁止把全宽作者邮箱行或注释粘进最右侧窄块（消除作者块与 `SIGMOD` p.2 图表重叠框）；
+  3. `xy_cut_order_with_diagnostics` 在窄标题横向横跨下方 `>= 2` 列作者网格时强制先切标题再切作者列，修正 `Attention Is All You Need` 标题与首名作者次序；
+  4. `build_scientific_section_index` 采用剥离前导序号的标题键去重同页书签与编号标题（`arxiv-1706.03762.pdf` 章节从 38 条去重为 28 条）；`_merge_line_words_to_fragments` 收紧密集表列容差至 `max(3.0, 0.45 * med_h)` 并保持 `±`/`[CI]`/科学计数指数粘连。
+- 新增 4 项单测与反例（`pytest -v` 扩至 **24 passed**），两篇真实论文端到端 `verify_parse` 全项通过。
+
 ## 2026-12-14｜v2.1：五类真实论文共性机制修复与前后对比实测
 - 针对真实开源论文（`SIGMOD2019-demo-duckdb.pdf`、`arxiv-1706.03762.pdf`）实测暴露的 5 类共性机制缺陷完成统一根治（无任何单篇特判）：
   1. **自适应词间容差（`_pdfplumber_extract_words_adaptive`）**：按字号 `x_tolerance_ratio=0.16` 抽取（回退按中位字号缩放），消除 `pdflatex`/ACM 紧凑字体词黏连；

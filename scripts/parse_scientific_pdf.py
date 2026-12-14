@@ -403,6 +403,7 @@ class WordBox:
     bbox: BBox
     font_size: float = 10.0
     is_bold: bool = False
+    rotation: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1186,17 @@ def xy_cut_order_with_diagnostics(
                                     same_regime = (min_col_iou >= 0.50) or flush_contained
                                 if not same_regime:
                                     return _recurse(top_blks) + _recurse(bot_blks)
+                            elif (
+                                len(top_cols) == 1
+                                and len(bot_cols) >= 2
+                                and max(
+                                    _interval_overlap(top_cols[0][0], top_cols[0][1], bc[0], bc[1])
+                                    / max(1.0, top_cols[0][1] - top_cols[0][0])
+                                    for bc in bot_cols
+                                ) < 0.85
+                            ):
+                                # Centered narrow title/heading straddling multiple columns below
+                                return _recurse(top_blks) + _recurse(bot_blks)
                 if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
                     return split
         elif narrow_blocks:
@@ -1362,18 +1374,24 @@ def _merge_line_words_to_fragments(line_words: Sequence[WordBox]) -> list[WordBo
         return []
     heights = [max(2.0, w.bbox[3] - w.bbox[1]) for w in line_words]
     med_h = statistics.median(heights)
-    gap_tol = max(4.5, 0.80 * med_h)
+    gap_tol = max(3.0, 0.45 * med_h)
     frags: list[WordBox] = [line_words[0]]
     for w in line_words[1:]:
         prev = frags[-1]
         gap = w.bbox[0] - prev.bbox[2]
-        # Keep ±, +/-, negative signs, and bracketed CI intervals glued inside a single cell
-        glue_math = (
-            prev.text.endswith(("±", "+/-", "["))
-            or w.text.startswith(("±", "+/-", "]"))
-            or (prev.text.rstrip().endswith(",") and "[" in prev.text and "]" not in prev.text)
+        # Keep ±, +/-, scientific operators, superscript exponents, and [CI] intervals glued inside a single cell
+        is_super_pair = (
+            gap <= 0.75 * med_h
+            and len(w.text.strip()) <= 2
+            and (w.font_size < 0.85 * prev.font_size or w.bbox[1] < prev.bbox[1] - 0.8)
         )
-        eff_tol = max(gap_tol, 1.35 * med_h) if glue_math else gap_tol
+        glue_math = (
+            prev.text.endswith(("±", "+/-", "[", "·", "×", "−", "+", "=", "."))
+            or w.text.startswith(("±", "+/-", "]", "·", "×", "−", "+", "=", "."))
+            or (prev.text.rstrip().endswith(",") and "[" in prev.text and "]" not in prev.text)
+            or is_super_pair
+        )
+        eff_tol = max(gap_tol, 1.10 * med_h) if glue_math else gap_tol
         if gap <= eff_tol:
             frags[-1] = WordBox(
                 text=f"{prev.text} {w.text}".strip(),
@@ -1385,6 +1403,7 @@ def _merge_line_words_to_fragments(line_words: Sequence[WordBox]) -> list[WordBo
                 ),
                 font_size=max(prev.font_size, w.font_size),
                 is_bold=prev.is_bold or w.is_bold,
+                rotation=prev.rotation or w.rotation,
             )
         else:
             frags.append(w)
@@ -1901,11 +1920,16 @@ def build_scientific_section_index(
                 )
         updated_pages.append(dataclasses.replace(pg, blocks=tuple(new_blocks)))
 
-    # Deduplicate bookmark vs heading collisions on same page & title
+    # Deduplicate bookmark vs heading collisions on same page & title (invariant to numbering prefixes)
+    def _strip_sec_prefix(t: str) -> str:
+        s = re.sub(r"^\s*(?:第[一二三四五六七八九十百]+[章节]\s*|[一二三四五六七八九十]+[、.]\s*|[（(][一二三四五六七八九十]+[)）]\s*)", "", t)
+        s = re.sub(r"^\s*(?:\d+(?:\.\d+){0,3}|[IVX]{1,5}|[A-Z])\.?\s+", "", s)
+        return s.strip() or t.strip()
+
     seen: set[tuple[int, str]] = set()
     deduped: list[tuple[int, int, str, str, str, str, str | None]] = []
     for item in sorted(raw_entries, key=lambda x: (x[0], x[4] != "heading_font_cluster", x[1])):
-        key = (item[0], normalize_text(item[2]))
+        key = (item[0], normalize_text(_strip_sec_prefix(item[2])) or normalize_text(item[2]))
         if key in seen:
             continue
         seen.add(key)
@@ -4072,17 +4096,29 @@ def _group_words_to_blocks(
         line_segments.append(_make_text_line(ln[seg_start:]))
 
     # Group consecutive vertically adjacent segments with horizontal overlap into blocks
+    # Guard: never merge rotated with upright lines, and never glue a wide line spanning >= 2 sibling blocks onto one sibling.
     blocks_raw: list[list[TextLine]] = []
     for seg in sorted(line_segments, key=lambda s: (s.bbox[1], s.bbox[0])):
-        placed = False
         seg_xc = (seg.bbox[0] + seg.bbox[2]) / 2.0
+        seg_w = max(1.0, seg.bbox[2] - seg.bbox[0])
+        vert_cands: list[list[TextLine]] = []
         for blk_lines in reversed(blocks_raw):
             prev = blk_lines[-1]
             line_h = max(6.0, prev.bbox[3] - prev.bbox[1])
             dy = seg.bbox[1] - prev.bbox[3]
-            if -0.3 * line_h <= dy <= 0.9 * line_h:
+            if -0.3 * line_h <= dy <= 0.9 * line_h and seg.rotation == prev.rotation:
                 ov = _interval_overlap(prev.bbox[0], prev.bbox[2], seg.bbox[0], seg.bbox[2])
-                min_w = max(1.0, min(prev.bbox[2] - prev.bbox[0], seg.bbox[2] - seg.bbox[0]))
+                if ov > 0.0:
+                    vert_cands.append(blk_lines)
+        placed = False
+        if len(vert_cands) < 2:
+            for blk_lines in vert_cands:
+                prev = blk_lines[-1]
+                prev_w = max(1.0, prev.bbox[2] - prev.bbox[0])
+                if seg_w > 1.8 * prev_w and (seg_w - prev_w) > 45.0 and seg.bbox[0] < prev.bbox[0] - 20.0:
+                    continue
+                ov = _interval_overlap(prev.bbox[0], prev.bbox[2], seg.bbox[0], seg.bbox[2])
+                min_w = max(1.0, min(prev_w, seg_w))
                 if ov / min_w >= 0.35 or (prev.bbox[0] - 8.0 <= seg_xc <= prev.bbox[2] + 8.0):
                     # Split if font size jumps sharply (heading -> body)
                     if abs(seg.font_size - prev.font_size) <= 1.5 and seg.is_bold == prev.is_bold:
@@ -4101,6 +4137,7 @@ def _group_words_to_blocks(
         by1 = max(l.bbox[3] for l in bl)
         avg_sz = sum(l.font_size for l in bl) / len(bl)
         is_bold = sum(1 for l in bl if l.is_bold) >= max(1, (len(bl) + 1) // 2)
+        rot = bl[0].rotation
         text = "\n".join(l.text for l in bl)
         out.append(
             TextBlock(
@@ -4112,6 +4149,7 @@ def _group_words_to_blocks(
                 lines=tuple(bl),
                 avg_font_size=avg_sz,
                 is_bold=is_bold,
+                rotation=rot,
                 extraction_method=extraction_method,
                 confidence=None,
             )
@@ -4127,7 +4165,8 @@ def _make_text_line(words: Sequence[WordBox]) -> TextLine:
     by1 = max(w.bbox[3] for w in words)
     avg_sz = sum(w.font_size for w in words) / len(words)
     bold = sum(1 for w in words if w.is_bold) >= max(1, (len(words) + 1) // 2)
-    return TextLine(text=text, bbox=(bx0, by0, bx1, by1), font_size=avg_sz, is_bold=bold)
+    rot = 90.0 if any(abs(w.rotation) in (90, 270) for w in words) else 0.0
+    return TextLine(text=text, bbox=(bx0, by0, bx1, by1), font_size=avg_sz, is_bold=bold, rotation=rot)
 
 
 def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
@@ -4243,10 +4282,17 @@ def _pdfplumber_fallback_x_tol(page: Any) -> float:
 
 
 def _pdfplumber_extract_words_adaptive(page: Any) -> list[dict[str, Any]]:
-    try:
-        return page.extract_words(x_tolerance_ratio=0.16, extra_attrs=["fontname", "size"]) or []
-    except TypeError:
-        return page.extract_words(x_tolerance=_pdfplumber_fallback_x_tol(page), extra_attrs=["fontname", "size"]) or []
+    for attrs in (["fontname", "size", "upright"], ["fontname", "size"]):
+        try:
+            return page.extract_words(x_tolerance_ratio=0.16, extra_attrs=attrs) or []
+        except TypeError:
+            try:
+                return page.extract_words(x_tolerance=_pdfplumber_fallback_x_tol(page), extra_attrs=attrs) or []
+            except Exception:
+                continue
+        except Exception:
+            continue
+    return []
 
 
 def _pdfplumber_extract_text_adaptive(page: Any) -> str:
@@ -4310,7 +4356,8 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
                 fn = str(w.get("fontname", ""))
                 sz = float(w.get("size", 10.0))
                 is_bold = "bold" in fn.lower() or "black" in fn.lower()
-                words.append(WordBox(str(w["text"]), (float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"])), sz, is_bold))
+                rot = 90.0 if w.get("upright") is False else 0.0
+                words.append(WordBox(str(w["text"]), (float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"])), sz, is_bold, rot))
 
             blocks = _group_words_to_blocks(words, page=idx, physical_page_id=pid, page_width=pw, page_height=ph, extraction_method="pdfplumber_layout")
 

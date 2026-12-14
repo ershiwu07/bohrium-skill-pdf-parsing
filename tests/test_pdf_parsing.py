@@ -1154,4 +1154,100 @@ def test_v21_compact_word_spacing_and_empty_diagram_box_rejection(tmp_path: Path
     assert res["tables"] == []
 
 
+# ---------------------------------------------------------------------------
+# v2.2 Universal Mechanism Tests & Counterexamples
+# ---------------------------------------------------------------------------
+
+
+def test_v22_wide_email_non_merge_and_centered_title_regime() -> None:
+    """Verify spanning line under sibling author blocks stays separate and centered narrow title precedes authors."""
+    words = [
+        # Centered narrow title straddling columns below (width ~ 180pt vs 380pt total)
+        psp.WordBox("Compact", (215, 148, 275, 165), font_size=16.0, is_bold=True),
+        psp.WordBox("Title", (280, 148, 395, 165), font_size=16.0, is_bold=True),
+        # Three author columns side-by-side (gaps >= 25pt trigger gutter split in _group_words_to_blocks)
+        psp.WordBox("AuthorA", (130, 230, 200, 242), font_size=10.0),
+        psp.WordBox("AuthorB", (240, 230, 310, 242), font_size=10.0),
+        psp.WordBox("AuthorC", (350, 230, 420, 242), font_size=10.0),
+        # Lab affiliations directly below each author
+        psp.WordBox("LabA", (132, 246, 195, 256), font_size=9.5),
+        psp.WordBox("LabB", (242, 246, 305, 256), font_size=9.5),
+        psp.WordBox("LabC", (352, 246, 415, 256), font_size=9.5),
+        # Single full-width email line below all 3 author columns (must NOT glue onto AuthorC)
+        psp.WordBox("a@lab.org", (125, 260, 205, 270), font_size=9.5),
+        psp.WordBox("b@lab.org", (215, 260, 295, 270), font_size=9.5),
+        psp.WordBox("c@lab.org", (305, 260, 485, 270), font_size=9.5),
+    ]
+    blocks = psp._group_words_to_blocks(
+        words, page=1, physical_page_id="pdf-page-000001", page_width=612.0, page_height=792.0, extraction_method="synthetic"
+    )
+    # Email line must be its own block separate from AuthorC/LabC
+    email_blks = [b for b in blocks if "a@lab.org" in b.text]
+    assert len(email_blks) == 1
+    assert "AuthorC" not in email_blks[0].text
+    assert all(b.bbox[0] <= 215 or b.bbox[3] < 258 for b in blocks if "AuthorC" in b.text)
+
+    ordered, _ = psp.xy_cut_order_with_diagnostics(blocks, 612.0, 792.0)
+    ord_texts = [b.text.replace("\n", " ") for b in ordered]
+    assert ord_texts[0] == "Compact Title"
+    assert ord_texts.index("AuthorA LabA") < ord_texts.index("AuthorB LabB") < ord_texts.index("AuthorC LabC")
+    assert ord_texts.index("AuthorC LabC") < ord_texts.index("a@lab.org b@lab.org c@lab.org")
+
+
+def test_v22_rotated_single_char_margin_stamp_filtered() -> None:
+    """Verify single-character rotated outer-margin stamps get rotation=90 and are filtered while upright prose stays intact."""
+    words = [
+        psp.WordBox("A", (16, 278, 36, 293), font_size=9.0, rotation=90.0),
+        psp.WordBox("2", (16, 298, 36, 308), font_size=9.0, rotation=90.0),
+        psp.WordBox("]", (16, 318, 36, 325), font_size=9.0, rotation=90.0),
+        psp.WordBox("Normal", (72, 280, 120, 292), font_size=10.0, rotation=0.0),
+        psp.WordBox("body", (123, 280, 160, 292), font_size=10.0, rotation=0.0),
+        psp.WordBox("paragraph.", (163, 280, 240, 292), font_size=10.0, rotation=0.0),
+    ]
+    blks = psp._group_words_to_blocks(
+        words, page=1, physical_page_id="pdf-page-000001", page_width=612.0, page_height=792.0, extraction_method="synthetic"
+    )
+    res = psp.run_parsing_pipeline_on_layouts([psp.PageLayout(1, "pdf-page-000001", 612.0, 792.0, blocks=blks)], case_id="v22-rot")
+    assert len(res["blocks"]) == 1
+    assert res["blocks"][0]["raw_text"] == "Normal body paragraph."
+    assert len(res["noise_blocks"]) >= 2
+    assert all(n["role"] == "margin_stamp" for n in res["noise_blocks"])
+
+
+def test_v22_bookmark_prefix_invariant_dedup_and_counterexample() -> None:
+    """Verify unnumbered bookmark deduplicates against numbered heading on same page while distinct headings stay."""
+    p2 = psp.PageLayout(
+        2, "pdf-page-000002", 612.0, 792.0,
+        blocks=(
+            psp.TextBlock("h1", 2, "pdf-page-000002", (72, 90, 240, 108), "1 Introduction", avg_font_size=12.0, is_bold=True),
+            psp.TextBlock("b1", 2, "pdf-page-000002", (72, 120, 520, 260), "Intro prose.", avg_font_size=10.0),
+            psp.TextBlock("h2", 2, "pdf-page-000002", (72, 300, 240, 318), "2 Background", avg_font_size=12.0, is_bold=True),
+        ),
+    )
+    bookmarks = (("Introduction", 2, 1), ("Background", 2, 1), ("Related Work", 2, 1))
+    sec_idx, _ = psp.build_scientific_section_index([p2], bookmarks=bookmarks)
+    titles = [e.title for e in sec_idx.entries]
+    assert "1 Introduction" in titles and "Introduction" not in titles
+    assert "2 Background" in titles and "Background" not in titles
+    assert "Related Work" in titles  # counterexample: distinct bookmark title preserved
+
+
+def test_v22_dense_numeric_fragment_split_vs_scientific_glue() -> None:
+    """Verify adjacent narrow numeric columns stay split while multi-word text & scientific exponents stay glued."""
+    # Height ~ 9pt -> gap_tol = 4.05pt; inter-col gaps = 5.5pt must split, multi-word gap = 2.4pt must glue, superscript = 5.0pt must glue
+    line_words = [
+        psp.WordBox("512", (100, 200, 118, 209), font_size=9.0),
+        psp.WordBox("2048", (123.5, 200, 146, 209), font_size=9.0),
+        psp.WordBox("8", (151.5, 200, 157, 209), font_size=9.0),
+        psp.WordBox("10", (200, 200, 212, 209), font_size=9.0),
+        psp.WordBox("19", (217.0, 198, 226, 205), font_size=6.5),  # superscript exponent
+        psp.WordBox("WSJ", (260, 200, 282, 209), font_size=9.0),
+        psp.WordBox("only", (284.4, 200, 306, 209), font_size=9.0),
+    ]
+    frags = psp._merge_line_words_to_fragments(line_words)
+    frag_texts = [f.text for f in frags]
+    assert frag_texts == ["512", "2048", "8", "10 19", "WSJ only"]
+
+
+
 
