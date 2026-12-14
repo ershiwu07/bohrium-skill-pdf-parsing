@@ -1,5 +1,14 @@
 # DEVLOG — 赛题一：科研 PDF 文档解析 Skill
 
+## 2026-12-14｜v2.1：五类真实论文共性机制修复与前后对比实测
+- 针对真实开源论文（`SIGMOD2019-demo-duckdb.pdf`、`arxiv-1706.03762.pdf`）实测暴露的 5 类共性机制缺陷完成统一根治（无任何单篇特判）：
+  1. **自适应词间容差（`_pdfplumber_extract_words_adaptive`）**：按字号 `x_tolerance_ratio=0.16` 抽取（回退按中位字号缩放），消除 `pdflatex`/ACM 紧凑字体词黏连；
+  2. **学术脚注排版约束 + 大字号主标题防误滤（`classify_page_noise_and_roles`）**：要求数字编号脚注必须严格小于 `0.92 * body_size` 或非加粗且带短横线，方括号 `[n]` 限缩至小字号或带短横线，补充 Unicode `∗ (\u2217)` 识别；并豁免 `>= 1.15 * body_size` 主标题免受跨页页眉误滤；
+  3. **空图框、热力图微网格过滤与三线表让位（`_extract_pages_with_pdfplumber`）**：过滤 `< 2` 列、`< 2` 行、低密度稀疏框及 `>= 12` 列且中位列宽 `< 16pt` 的热力图网格，清除 DuckDB p.3 空框与 arXiv p.13–15 注意力矩阵误报，并使 arXiv p.9 大表回归 `7` 列 `booktabs_vector`；
+  4. **章节树噪声抑制（`_classify_scientific_heading` / `build_scientific_section_index`）**：拒收少于 2 个字母/汉字或纯单字母 token，禁用图/表框内及首页标题-正文间作者带的无编号字体回退；
+  5. **Y-重叠守卫与列制式边界切分（`xy_cut_order_with_diagnostics`）**：无宽障碍时仅在 x-带存在垂直 Y 重叠时切栏，并在相邻水平带间发生非齐左列制式跃迁（居中作者网格 vs 左对齐双栏正文）时先分带再分栏。
+- 新增 3 组 v2.1 单测与反例回归，`pytest -v` 增至 **20 项全绿**；两篇公开论文内容级复测全项通过 `verify_parse.py`（DuckDB `sections=8/8`、`footnotes=2/2`、`tables=0`；arXiv p.9 恢复 `7x23` `booktabs_vector`、全文准确命中 4 表 2 注）。
+
 ## 2026-12-14｜v2：深度调研落地、宽障碍 XY-Cut、12 项硬门禁、A01-A11 与公开论文验证
 - **解析流水线升级（`scripts/parse_scientific_pdf.py`）**：
   - 实现双轴 `preflight_pdf`（认证状态 vs `extract_permission`，严格禁止 `DENIED` 时用渲染 OCR 绕过）与 `DeadlineBudget`（`600s` 软超时 / `720s` 硬超时 / `45s` 预留 + `SKIPPED_BUDGET` 优雅降级 + `_atomic_write_text` + `checkpoint.jsonl`）。

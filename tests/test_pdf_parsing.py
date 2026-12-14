@@ -1032,3 +1032,126 @@ def test_table_filtered_contiguous_reading_order_and_suspect_symbol_contract() -
     assert any("silent_encoding_corruption_in_healthy_block:math_para" in e for e in errs_unlogged)
 
 
+# ---------------------------------------------------------------------------
+# v2.1 Universal Mechanism Tests & Counterexamples
+# ---------------------------------------------------------------------------
+
+
+def test_v21_author_grid_regime_split_and_running_title_protection() -> None:
+    """Verify centered 2-col author grid precedes ABSTRACT, author names stay out of sections, and 20pt title survives header filter."""
+    p1 = psp.PageLayout(
+        1,
+        "pdf-page-000001",
+        612.0,
+        792.0,
+        blocks=(
+            psp.TextBlock("p1_title", 1, "pdf-page-000001", (92, 72, 520, 95), "Embedded Analytical Database System", avg_font_size=20.0, is_bold=True),
+            psp.TextBlock("a1_name", 1, "pdf-page-000001", (137, 113, 228, 127), "Alice Researcher", avg_font_size=14.0),
+            psp.TextBlock("a1_mail", 1, "pdf-page-000001", (138, 129, 227, 153), "alice@lab.org\nUniv A", avg_font_size=10.5),
+            psp.TextBlock("a2_name", 1, "pdf-page-000001", (374, 113, 484, 127), "Bob Scientist", avg_font_size=14.0),
+            psp.TextBlock("a2_mail", 1, "pdf-page-000001", (390, 129, 468, 153), "bob@lab.org\nUniv B", avg_font_size=10.5),
+            psp.TextBlock("abs_h", 1, "pdf-page-000001", (53, 164, 118, 176), "ABSTRACT", avg_font_size=12.0, is_bold=True),
+            psp.TextBlock("l_body", 1, "pdf-page-000001", (53, 180, 295, 360), "Left abstract body prose.", avg_font_size=10.0),
+            psp.TextBlock("r_head", 1, "pdf-page-000001", (317, 164, 440, 176), "1 INTRODUCTION", avg_font_size=12.0, is_bold=True),
+            psp.TextBlock("r_body", 1, "pdf-page-000001", (317, 180, 559, 360), "Right introduction body prose.", avg_font_size=10.0),
+        ),
+    )
+    p2 = psp.PageLayout(
+        2, "pdf-page-000002", 612.0, 792.0,
+        blocks=(
+            psp.TextBlock("p2_hdr", 2, "pdf-page-000002", (92, 72, 320, 84), "Embedded Analytical Database System", avg_font_size=8.5),
+            psp.TextBlock("p2_b", 2, "pdf-page-000002", (53, 120, 295, 300), "Second page body prose.", avg_font_size=10.0),
+        ),
+    )
+    p3 = psp.PageLayout(
+        3, "pdf-page-000003", 612.0, 792.0,
+        blocks=(
+            psp.TextBlock("p3_hdr", 3, "pdf-page-000003", (92, 72, 320, 84), "Embedded Analytical Database System", avg_font_size=8.5),
+            psp.TextBlock("p3_b", 3, "pdf-page-000003", (53, 120, 295, 300), "Third page body prose.", avg_font_size=10.0),
+        ),
+    )
+    res = psp.run_parsing_pipeline_on_layouts([p1, p2, p3], case_id="v21-author-grid")
+    p1_order = [b["block_id"] for b in res["blocks"] if b["page"] == 1]
+    assert p1_order == ["p1_title", "a1_name", "a1_mail", "a2_name", "a2_mail", "abs_h", "l_body", "r_head", "r_body"]
+    noise_ids = {n["block_id"] for n in res["noise_blocks"]}
+    assert "p1_title" not in noise_ids
+    assert {"p2_hdr", "p3_hdr"}.issubset(noise_ids)
+
+    sec_titles = [s["title"] for s in res["sections"]]
+    assert "Embedded Analytical Database System" in sec_titles
+    assert "ABSTRACT" in sec_titles
+    assert "1 INTRODUCTION" in sec_titles
+    assert "Alice Researcher" not in sec_titles
+    assert "Bob Scientist" not in sec_titles
+
+    # Counterexample: aligned 2-col paragraphs (IoU >= 0.50) must still read left column then right column
+    aligned_2col = (
+        psp.TextBlock("l1", 1, "pdf-page-000001", (50, 120, 280, 260), "L1."),
+        psp.TextBlock("l2", 1, "pdf-page-000001", (50, 280, 280, 420), "L2."),
+        psp.TextBlock("r1", 1, "pdf-page-000001", (315, 120, 545, 260), "R1."),
+        psp.TextBlock("r2", 1, "pdf-page-000001", (315, 280, 545, 420), "R2."),
+    )
+    ord_aligned, _ = psp.xy_cut_order_with_diagnostics(tuple(reversed(aligned_2col)), 600.0, 800.0)
+    assert [b.block_id for b in ord_aligned] == ["l1", "l2", "r1", "r2"]
+
+
+def test_v21_bottom_heading_vs_footnote_and_diagram_letter_suppression() -> None:
+    """Verify bottom-band bold headings stay headings, Unicode footnotes stay footnotes, and diagram tokens stay out of sections."""
+    pg = psp.PageLayout(
+        1,
+        "pdf-page-000001",
+        600.0,
+        800.0,
+        blocks=(
+            psp.TextBlock("body", 1, "pdf-page-000001", (60, 100, 540, 220), "Main scientific body prose for reference sizing.", avg_font_size=10.0),
+            psp.TextBlock("img_q", 1, "pdf-page-000001", (200, 250, 220, 275), "?", avg_font_size=14.0, is_bold=True),
+            psp.TextBlock("img_lc", 1, "pdf-page-000001", (240, 250, 310, 275), "L C", avg_font_size=14.0, is_bold=True),
+            psp.TextBlock("bot_h1", 1, "pdf-page-000001", (60, 580, 320, 598), "2 DESIGN AND IMPLEMENTATION", avg_font_size=11.5, is_bold=True),
+            psp.TextBlock("bot_h2", 1, "pdf-page-000001", (60, 620, 300, 636), "3 Model Architecture", avg_font_size=11.0, is_bold=True),
+            psp.TextBlock("ref_b", 1, "pdf-page-000001", (60, 660, 520, 680), "[1] Researcher A et al. Neural sequence models. 2017.", avg_font_size=10.0),
+            psp.TextBlock("fn_u", 1, "pdf-page-000001", (60, 710, 500, 728), "\u2217 Equal contribution across authors.", avg_font_size=9.0),
+            psp.TextBlock("fn_n", 1, "pdf-page-000001", (60, 735, 360, 750), "1 https://example.org/code", avg_font_size=8.0),
+        ),
+        images=(psp.ImageRegion("im1", 1, "pdf-page-000001", (180, 240, 360, 360)),),
+    )
+    res = psp.run_parsing_pipeline_on_layouts([pg], case_id="v21-bot-heading")
+    sec_titles = [s["title"] for s in res["sections"]]
+    fn_ids = {f["block_id"] for f in res["footnotes"]}
+
+    assert "2 DESIGN AND IMPLEMENTATION" in sec_titles
+    assert "3 Model Architecture" in sec_titles
+    assert "?" not in sec_titles and "L C" not in sec_titles
+    assert "bot_h1" not in fn_ids and "bot_h2" not in fn_ids
+    assert "ref_b" not in fn_ids
+    assert {"fn_u", "fn_n"}.issubset(fn_ids)
+
+
+def test_v21_compact_word_spacing_and_empty_diagram_box_rejection(tmp_path: Path) -> None:
+    """Verify adaptive pdfplumber word tolerance splits tight 9.5pt words and skips empty vector diagram frames."""
+    # Emit a tight-kerning 9.5pt sentence with tiny (~2.1pt) inter-word gaps + an empty 1-col diagram rectangle
+    words_line = [
+        ("The", 60.0),
+        ("immense", 78.2),     # gap ~ 2.4pt at 9.5pt (< default x_tolerance=3.0, > 0.16*9.5=1.52)
+        ("popularity", 119.8),
+        ("shows", 166.0),
+    ]
+    tight_stream = ""
+    for wtxt, wx in words_line:
+        tight_stream += _pdf_text("F1", 9.5, wx, 700, wtxt)
+    # Empty 1-col rectangle diagram box below text (no text inside)
+    tight_stream += (
+        "0.5 w "
+        "100 500 m 300 500 l S "
+        "100 420 m 300 420 l S "
+        "100 500 m 100 420 l S "
+        "300 500 m 300 420 l S\n"
+    )
+    pdf_path = tmp_path / "tight_diagram.pdf"
+    pdf_path.write_bytes(_build_minimal_pdf([tight_stream]))
+    res = psp.parse_pdf_file(pdf_path, case_id="v21-tight", enable_ocr=False)
+    assert vp.verify_result_payload(res)[0]
+    assert "The immense popularity shows" in res["markdown"]
+    assert res["tables"] == []
+
+
+

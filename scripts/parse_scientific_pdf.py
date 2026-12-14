@@ -181,8 +181,16 @@ _CONTINUATION_MARKER_RE = re.compile(
     r"续表|续上表|续前表|接上页|承上页",
     re.IGNORECASE,
 )
+_FOOTNOTE_SYMBOL_OR_KW_RE = re.compile(
+    r"^(?:[\*∗\u2217†‡§¶]+(?:\s|$)|"
+    r"Corresponding\s+author|E-?mail\s*[:：]|Present\s+address|Equal\s+contribution|"
+    r"注\s*[:：]|基金项目\s*[:：]|作者简介\s*[:：]|收稿日期\s*[:：]|https?://)",
+    re.IGNORECASE,
+)
+_FOOTNOTE_BRACKET_RE = re.compile(r"^\[\d{1,3}\]\s+\S")
+_FOOTNOTE_NUM_START_RE = re.compile(r"^\d{1,2}\s+[A-Za-z\u4e00-\u9fff]")
 _FOOTNOTE_START_RE = re.compile(
-    r"^(?:[\*†‡§¶]+(?:\s|$)|\[\d{1,3}\]\s+\S|\d{1,2}\s+[A-Za-z\u4e00-\u9fff]|"
+    r"^(?:[\*∗\u2217†‡§¶]+(?:\s|$)|\[\d{1,3}\]\s+\S|\d{1,2}\s+[A-Za-z\u4e00-\u9fff]|"
     r"Corresponding\s+author|E-?mail\s*[:：]|Present\s+address|Equal\s+contribution|"
     r"注\s*[:：]|基金项目\s*[:：]|作者简介\s*[:：]|收稿日期\s*[:：]|https?://)",
     re.IGNORECASE,
@@ -920,7 +928,13 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
         h = pg.height or 1.0
         for blk in pg.blocks:
             txt = blk.text.strip()
-            if not txt or len(txt) > 160 or _CAPTION_RE.match(txt) or _FOOTNOTE_START_RE.match(txt):
+            if (
+                not txt
+                or len(txt) > 160
+                or _CAPTION_RE.match(txt)
+                or _FOOTNOTE_START_RE.match(txt)
+                or blk.avg_font_size >= 1.15 * body_size
+            ):
                 continue
             key = _norm_for_repetition(txt)
             if not key:
@@ -969,15 +983,36 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
             health_detail = ",".join(health.reasons)
 
             role = blk.role
-            # Protect captions, footnotes, and display formulas BEFORE noise filters
+            is_heading_like_num = (
+                blk.is_bold
+                or blk.avg_font_size > 0.92 * body_size
+                or (len(txt) <= 80 and txt.isupper())
+            )
+            has_short_rule = _block_has_short_rule_above(blk, pg)
+            # Protect captions, typographically valid footnotes, and display formulas BEFORE noise filters
             if _CAPTION_RE.match(txt):
                 role = "caption"
             elif y0n >= 0.65 and (
-                _FOOTNOTE_START_RE.match(txt)
+                (
+                    _FOOTNOTE_SYMBOL_OR_KW_RE.match(txt)
+                    and blk.avg_font_size <= 1.02 * body_size
+                    and not (blk.is_bold and blk.avg_font_size >= 0.98 * body_size and len(txt) <= 80)
+                )
+                or (
+                    _FOOTNOTE_BRACKET_RE.match(txt)
+                    and (blk.avg_font_size <= 0.88 * body_size or (has_short_rule and blk.avg_font_size <= 1.02 * body_size))
+                )
+                or (
+                    _FOOTNOTE_NUM_START_RE.match(txt)
+                    and (
+                        blk.avg_font_size <= 0.92 * body_size
+                        or (has_short_rule and blk.avg_font_size <= 1.02 * body_size and not is_heading_like_num)
+                    )
+                )
                 or (
                     blk.avg_font_size <= 0.88 * body_size
                     and (
-                        _block_has_short_rule_above(blk, pg)
+                        has_short_rule
                         or (y0n >= 0.80 and len(txt) <= 450 and key not in rep_bot)
                     )
                 )
@@ -989,13 +1024,13 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
                 bh > 3.0 * max(1.0, bw) and (x1n <= 0.10 or x0n >= 0.90) and len(txt) >= 4
             ):
                 role = "margin_stamp"
-            elif y0n < 0.12 and y1n < 0.18 and (
+            elif y0n < 0.12 and y1n < 0.18 and blk.avg_font_size < 1.15 * body_size and (
                 key in rep_top
                 or blk.block_id in linear_pgnum_ids
                 or (total_pages <= 2 and _BARE_PAGE_NUM_RE.fullmatch(txt) and y1n <= 0.11)
             ):
                 role = "running_header"
-            elif y1n > 0.88 and y0n > 0.82 and (
+            elif y1n > 0.88 and y0n > 0.82 and blk.avg_font_size < 1.15 * body_size and (
                 key in rep_bot
                 or blk.block_id in linear_pgnum_ids
                 or (total_pages <= 2 and _BARE_PAGE_NUM_RE.fullmatch(txt) and y0n >= 0.89)
@@ -1094,10 +1129,64 @@ def xy_cut_order_with_diagnostics(
         )
         narrow_blocks = [b for b in group if (b.bbox[2] - b.bbox[0]) < 0.55 * rw]
 
+        def _x_bands_overlap_vertically(grp: list[TextBlock], bands: Sequence[tuple[float, float]]) -> bool:
+            if len(bands) < 2:
+                return False
+            y_ranges: list[tuple[float, float]] = []
+            for bs, be in bands:
+                sub = [b for b in grp if bs - 0.1 <= ((b.bbox[0] + b.bbox[2]) / 2.0) <= be + 0.1]
+                if not sub:
+                    continue
+                y_ranges.append((min(b.bbox[1] for b in sub), max(b.bbox[3] for b in sub)))
+            for i in range(len(y_ranges)):
+                for j in range(i + 1, len(y_ranges)):
+                    if max(y_ranges[i][0], y_ranges[j][0]) < min(y_ranges[i][1], y_ranges[j][1]):
+                        return True
+            return False
+
         if not wide_blocks:
             x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
-            if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
-                return split
+            if len(x_bands) >= 2 and _x_bands_overlap_vertically(group, x_bands):
+                y_bands_cand = _merge_intervals([(b.bbox[1], b.bbox[3]) for b in group], min_gap=0.5)
+                if len(y_bands_cand) >= 2:
+                    y_groups: list[list[TextBlock]] = []
+                    valid_y_groups = True
+                    for ys, ye in y_bands_cand:
+                        yg = [b for b in group if ys - 0.1 <= ((b.bbox[1] + b.bbox[3]) / 2.0) <= ye + 0.1]
+                        if not yg:
+                            valid_y_groups = False
+                            break
+                        y_groups.append(yg)
+                    if valid_y_groups and sum(len(g) for g in y_groups) == len(group):
+                        for split_idx in range(1, len(y_groups)):
+                            prev_row_cols = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in y_groups[split_idx - 1]], min_gap=min_x_gap)
+                            curr_row_cols = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in y_groups[split_idx]], min_gap=min_x_gap)
+                            adj_iou = (
+                                min(interval_iou(pc, cc) for pc, cc in zip(prev_row_cols, curr_row_cols))
+                                if len(prev_row_cols) == len(curr_row_cols) >= 2
+                                else 0.0
+                            )
+                            if adj_iou >= 0.50:
+                                continue
+                            top_blks = [b for g in y_groups[:split_idx] for b in g]
+                            bot_blks = [b for g in y_groups[split_idx:] for b in g]
+                            if not top_blks or not bot_blks:
+                                continue
+                            top_cols = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in top_blks], min_gap=min_x_gap)
+                            bot_cols = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in bot_blks], min_gap=min_x_gap)
+                            if len(top_cols) >= 2 and len(bot_cols) >= 2:
+                                same_regime = False
+                                if len(top_cols) == len(bot_cols):
+                                    min_col_iou = min(interval_iou(tc, bc) for tc, bc in zip(top_cols, bot_cols))
+                                    flush_contained = all(
+                                        interval_containment(tc, bc) >= 0.85 and abs(tc[0] - bc[0]) <= 18.0
+                                        for tc, bc in zip(top_cols, bot_cols)
+                                    )
+                                    same_regime = (min_col_iou >= 0.50) or flush_contained
+                                if not same_regime:
+                                    return _recurse(top_blks) + _recurse(bot_blks)
+                if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
+                    return split
         elif narrow_blocks:
             # Partition mixed wide/narrow layouts only at wide-block Y-barriers so
             # aligned horizontal gaps inside parallel columns never cause cross-column interleaving.
@@ -1665,6 +1754,8 @@ def _classify_scientific_heading(
     *,
     body_font_size: float,
     is_first_page_top: bool,
+    allow_document_title: bool = True,
+    allow_unnumbered_font_fallback: bool = True,
 ) -> tuple[int, str] | None:
     """Detect section level and kind using numbering grammar + relative typography."""
     if block.role in (
@@ -1675,6 +1766,9 @@ def _classify_scientific_heading(
     text = re.sub(r"\s+", " ", block.text).strip()
     if not text or len(text) > 120 or _CAPTION_RE.match(text):
         return None
+    alpha_chars = re.findall(r"[A-Za-z\u4e00-\u9fff]", text)
+    if len(alpha_chars) < 2:
+        return None
     if text.endswith((".", "。", ",", ";", "?", "!")) and not re.match(r"^\d+\.\d+", text):
         # Likely prose sentence unless very large font title
         if block.avg_font_size < 1.25 * body_font_size:
@@ -1683,7 +1777,7 @@ def _classify_scientific_heading(
     size_ratio = block.avg_font_size / max(1.0, body_font_size)
     norm = normalize_text(text)
 
-    if is_first_page_top and size_ratio >= 1.32 and len(text) >= 8 and not _ARABIC_HEADING_RE.match(text):
+    if allow_document_title and is_first_page_top and size_ratio >= 1.32 and len(text) >= 8 and not _ARABIC_HEADING_RE.match(text):
         return (1, "document_title")
 
     if m := _APPENDIX_HEADING_RE.match(text):
@@ -1717,13 +1811,28 @@ def _classify_scientific_heading(
     if norm in _UNNUMBERED_SECTION_KEYWORDS and (size_ratio >= 1.02 or block.is_bold or text.isupper()):
         return (1, "backmatter" if norm in {"references", "bibliography", "acknowledgments", "acknowledgements", "参考文献", "致谢"} else "section")
 
-    # Pure font-clustering fallback for unnumbered bold/large subheadings
-    if size_ratio >= 1.22 and len(text) <= 90 and len(text.split()) <= 14:
-        return (1, "section")
-    if block.is_bold and size_ratio >= 1.08 and len(text) <= 70 and len(text.split()) <= 10:
-        return (2, "subsection")
+    # Pure font-clustering fallback for unnumbered bold/large subheadings outside diagram/author zones
+    toks = text.split()
+    all_single_char_toks = bool(toks) and all(len(re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]", "", t)) <= 1 for t in toks)
+    if allow_unnumbered_font_fallback and len(alpha_chars) >= 4 and not all_single_char_toks:
+        if size_ratio >= 1.22 and len(text) <= 90 and len(toks) <= 14:
+            return (1, "section")
+        if block.is_bold and size_ratio >= 1.08 and len(text) <= 70 and len(toks) <= 10:
+            return (2, "subsection")
 
     return None
+
+
+def _block_inside_any_box(block_bbox: BBox, boxes: Sequence[BBox], *, min_cov: float = 0.40) -> bool:
+    bw = max(1.0, block_bbox[2] - block_bbox[0])
+    bh = max(1.0, block_bbox[3] - block_bbox[1])
+    b_area = bw * bh
+    for box in boxes:
+        iw = _interval_overlap(block_bbox[0], block_bbox[2], box[0], box[2])
+        ih = _interval_overlap(block_bbox[1], block_bbox[3], box[1], box[3])
+        if (iw * ih) / b_area >= min_cov:
+            return True
+    return False
 
 
 def build_scientific_section_index(
@@ -1749,15 +1858,30 @@ def build_scientific_section_index(
 
     updated_pages: list[PageLayout] = []
     active_stack: list[tuple[int, str]] = []
+    seen_doc_title = False
+    seen_structural_section = False
 
     for pg in ordered_pages:
         h = pg.height or 1.0
+        fig_tbl_boxes: list[BBox] = [im.bbox for im in pg.images] + [tb.bbox for tb in pg.tables]
         new_blocks: list[TextBlock] = []
         for blk in pg.blocks:
             is_first_top = pg.page == 1 and (blk.bbox[1] / h) <= 0.35
-            cls = _classify_scientific_heading(blk, body_font_size=body_size, is_first_page_top=is_first_top)
+            in_fig_or_tbl = _block_inside_any_box(blk.bbox, fig_tbl_boxes)
+            in_author_zone = pg.page == 1 and seen_doc_title and not seen_structural_section and (blk.bbox[1] / h) <= 0.35
+            cls = _classify_scientific_heading(
+                blk,
+                body_font_size=body_size,
+                is_first_page_top=is_first_top,
+                allow_document_title=not seen_doc_title,
+                allow_unnumbered_font_fallback=(not in_fig_or_tbl) and (not in_author_zone),
+            )
             if cls is not None:
                 level, kind = cls
+                if kind == "document_title":
+                    seen_doc_title = True
+                elif kind in ("section", "subsection", "appendix", "backmatter"):
+                    seen_structural_section = True
                 title = re.sub(r"\s+", " ", blk.text).strip()
                 while active_stack and active_stack[-1][0] >= level:
                     active_stack.pop()
@@ -4109,6 +4233,39 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
         doc.close()
 
 
+def _pdfplumber_fallback_x_tol(page: Any) -> float:
+    sizes = [float(c["size"]) for c in (getattr(page, "chars", None) or ()) if c.get("text", "").strip() and float(c.get("size", 0.0)) > 4.0]
+    if not sizes:
+        return 1.6
+    sizes.sort()
+    med = sizes[len(sizes) // 2]
+    return max(0.8, min(2.4, 0.16 * med))
+
+
+def _pdfplumber_extract_words_adaptive(page: Any) -> list[dict[str, Any]]:
+    try:
+        return page.extract_words(x_tolerance_ratio=0.16, extra_attrs=["fontname", "size"]) or []
+    except TypeError:
+        return page.extract_words(x_tolerance=_pdfplumber_fallback_x_tol(page), extra_attrs=["fontname", "size"]) or []
+
+
+def _pdfplumber_extract_text_adaptive(page: Any) -> str:
+    try:
+        return page.extract_text(x_tolerance_ratio=0.16) or ""
+    except TypeError:
+        return page.extract_text(x_tolerance=_pdfplumber_fallback_x_tol(page)) or ""
+
+
+def _pdfplumber_extract_table_adaptive(tbl: Any, page: Any) -> list[list[Any]]:
+    try:
+        return tbl.extract(x_tolerance_ratio=0.16) or []
+    except TypeError:
+        try:
+            return tbl.extract(x_tolerance=_pdfplumber_fallback_x_tol(page)) or []
+        except TypeError:
+            return tbl.extract() or []
+
+
 def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     import pdfplumber  # type: ignore[import-not-found]
     font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
@@ -4147,7 +4304,7 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
             pid = f"pdf-page-{idx:06d}"
             obj_id = f"pdfobj:{pageid}" if pageid is not None else f"page:{idx}"
 
-            raw_words = page.extract_words(extra_attrs=["fontname", "size"]) or []
+            raw_words = _pdfplumber_extract_words_adaptive(page)
             words: list[WordBox] = []
             for w in raw_words:
                 fn = str(w.get("fontname", ""))
@@ -4176,12 +4333,25 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
                 found_tbls = page.find_tables() or []
             except Exception:
                 found_tbls = []
-            for tidx, tbl in enumerate(found_tbls):
-                raw_cells = tbl.extract() or []
-                if not raw_cells:
+            for tbl in found_tbls:
+                cols = tuple(tuple(float(v) for v in col.bbox) for col in tbl.columns)
+                if len(cols) < 2:
+                    # Reject empty diagram frames and degenerate 1-col frames so booktabs X-projection can recover columns
+                    continue
+                if len(cols) >= 12:
+                    col_ws = sorted(max(0.0, c[2] - c[0]) for c in cols)
+                    if col_ws[len(col_ws) // 2] < 16.0:
+                        # Reject pixel/heatmap micro-grids (e.g., attention matrix plots) masquerading as 20+ column tables
+                        continue
+                raw_cells = _pdfplumber_extract_table_adaptive(tbl, page)
+                if not raw_cells or len(raw_cells) < 2:
+                    continue
+                total_cells = sum(len(r) for r in raw_cells)
+                non_empty_cells = sum(1 for r in raw_cells for c in r if clean_cell(c))
+                min_density = 0.35 if len(cols) >= 12 else 0.15
+                if non_empty_cells < 2 or (non_empty_cells / max(1, total_cells)) < min_density:
                     continue
                 tb = tuple(float(v) for v in tbl.bbox)
-                cols = tuple(tuple(float(v) for v in col.bbox) for col in tbl.columns)
                 cboxes = tuple(
                     tuple(tuple(float(v) for v in box) if box is not None else None for box in row.cells)
                     for row in tbl.rows
@@ -4192,7 +4362,7 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
                         page=idx, physical_page_id=pid, bbox=tb, columns=cols,
                         cells=tuple(tuple(c for c in row) for row in raw_cells),
                         cell_boxes=cboxes, page_width=pw, page_height=ph,
-                        text_above=tabove, section_text=sabove, table_index=tidx,
+                        text_above=tabove, section_text=sabove, table_index=len(lattice_snaps),
                         caption=cap, table_label=tlbl, unit_hint=uhint,
                         extraction_method="lattice_table",
                         body_text_below=b_below, body_text_above=b_above,
@@ -4202,7 +4372,7 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
             pg_layout = PageLayout(
                 page=idx, physical_page_id=pid, width=pw, height=ph,
                 blocks=blocks, words=tuple(words), vector_lines=tuple(vlines),
-                images=tuple(images), raw_text=page.extract_text() or "",
+                images=tuple(images), raw_text=_pdfplumber_extract_text_adaptive(page),
                 extraction_method="pdfplumber_layout",
                 pdf_object_id=obj_id, rotation=int(getattr(page, "rotation", 0) or 0), font_risk=font_risks.get(idx, 0.0),
             )
