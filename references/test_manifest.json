@@ -1,0 +1,90 @@
+{
+  "_comment": "Evaluation manifest indexing open-access reference PDFs (downloaded outside submission repo for offline testing) and deterministic fault-injection classes A01-A11. Contains zero embedded binaries or fabricated answers.",
+  "open_access_targets": [
+    {
+      "id": "S01",
+      "source": "arXiv:1512.03385",
+      "url": "https://arxiv.org/pdf/1512.03385",
+      "layout_traits": ["double_column", "wide_figures", "booktabs_tables", "dense_formulas"]
+    },
+    {
+      "id": "S02",
+      "source": "SIGMOD2019-demo-duckdb",
+      "url": "https://duckdb.org/pdf/SIGMOD2019-demo-duckdb.pdf",
+      "layout_traits": ["double_column", "acm_format", "code_snippets", "lightweight_smoke"]
+    },
+    {
+      "id": "S03",
+      "source": "arXiv:1706.03762",
+      "url": "https://arxiv.org/pdf/1706.03762",
+      "layout_traits": ["single_column", "attention_figures", "footnotes", "mathematical_symbols"]
+    },
+    {
+      "id": "S04",
+      "source": "arXiv:1810.04805",
+      "url": "https://arxiv.org/pdf/1810.04805",
+      "layout_traits": ["double_column", "spanning_headers", "multi_page_tables"]
+    },
+    {
+      "id": "S05",
+      "source": "arXiv:2005.14165",
+      "url": "https://arxiv.org/pdf/2005.14165",
+      "layout_traits": ["long_document", "budget_stress_test", "appendices"]
+    },
+    {
+      "id": "S06",
+      "source": "arXiv:2303.08774",
+      "url": "https://arxiv.org/pdf/2303.08774",
+      "layout_traits": ["technical_report", "large_tables", "footnotes", "citations"]
+    },
+    {
+      "id": "S07",
+      "source": "arXiv:2103.15348",
+      "url": "https://arxiv.org/pdf/2103.15348",
+      "layout_traits": ["layoutparser", "multi_column", "diagrams", "visual_annotations"]
+    },
+    {
+      "id": "S08",
+      "source": "arXiv:2409.06820",
+      "url": "https://arxiv.org/pdf/2409.06820",
+      "layout_traits": ["modern_typesetting", "mixed_tables", "references"]
+    },
+    {
+      "id": "S09",
+      "source": "arXiv:2203.01017",
+      "url": "https://arxiv.org/pdf/2203.01017",
+      "layout_traits": ["table_recognition", "complex_colspan_rowspan", "booktabs"]
+    },
+    {
+      "id": "S10",
+      "source": "arXiv:1911.01547",
+      "url": "https://arxiv.org/pdf/1911.01547",
+      "layout_traits": ["chinese_english_mixed_or_unicode", "multi_style_headings"]
+    },
+    {
+      "id": "S11",
+      "source": "arXiv:2106.14881",
+      "url": "https://arxiv.org/pdf/2106.14881",
+      "layout_traits": ["dense_equations", "subscripts_superscripts", "algorithms"]
+    },
+    {
+      "id": "S12",
+      "source": "arXiv:2004.10934",
+      "url": "https://arxiv.org/pdf/2004.10934",
+      "layout_traits": ["arxiv_margin_stamp", "double_column", "multi_table"]
+    }
+  ],
+  "fault_injection_suite": [
+    {"id": "A01", "name": "pure_scan_no_ocr", "expected_behavior": "Emit honest placeholder + unreadable_scanned_no_ocr; zero fabricated text."},
+    {"id": "A02", "name": "image_table_unparsed", "expected_behavior": "Preserve caption + bbox anchor + partial_with_honest_annotations."},
+    {"id": "A03", "name": "raster_formula", "expected_behavior": "Flag raster formula region transparently without hallucinated LaTeX."},
+    {"id": "A04", "name": "tounicode_quarantine", "expected_behavior": "Quarantine PUA/CID/replacement block with raw_text=null; keep neighbors intact."},
+    {"id": "A05", "name": "missing_tounicode_benign", "expected_behavior": "Clean text with missing ToUnicode emits warning at most, never quarantined."},
+    {"id": "A06", "name": "owner_encrypted", "expected_behavior": "Respect extract_permission: ALLOWED parses normally, DENIED blocks OCR bypass."},
+    {"id": "A07", "name": "user_encrypted", "expected_behavior": "Differentiate PASSWORD_REQUIRED, PASSWORD_INVALID, and UNLOCKED_USER_PASSWORD."},
+    {"id": "A08", "name": "corrupt_pdf", "expected_behavior": "Return CORRUPT_PDF + unreadable_pdf cleanly."},
+    {"id": "A09", "name": "line_numbers_and_stamp", "expected_behavior": "Filter margin line numbers and vertical stamp into noise_blocks."},
+    {"id": "A10", "name": "cross_booktabs", "expected_behavior": "Stitch cross-page booktabs table and audit removed duplicate header rows."},
+    {"id": "A11", "name": "wide_figure_and_footnote", "expected_behavior": "Preserve double-column + wide figure* reading order and bottom footnote."}
+  ]
+}

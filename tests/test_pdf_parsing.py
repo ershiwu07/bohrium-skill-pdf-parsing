@@ -13,6 +13,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import evaluate_parsing as ep
 import parse_scientific_pdf as psp
 import verify_parse as vp
 
@@ -644,4 +645,390 @@ def test_end_to_end_real_pdf_cross_page_table_and_inline_order(tmp_path: Path) -
     assert "Physics Letters Series" not in md
     assert md.index("1. Results") < md.index("| Baseline |") < md.index("2. Discussion")
     assert md.index("| Proposed |") < md.index("2. Discussion")
+
+
+# ---------------------------------------------------------------------------
+# v2 Comprehensive Tests & Counterexamples
+# ---------------------------------------------------------------------------
+
+
+def test_xy_cut_wide_barrier_stratification_and_single_column_counterexample() -> None:
+    """Verify aligned gaps in mixed wide+multicolumn pages do not interleave, plus 3-col & 1-col counterexample."""
+    # Mixed 2-column with aligned vertical gaps between rows 1 & 2, bracketed by wide title + wide figure*
+    blocks_2col = (
+        psp.TextBlock("title", 1, "pdf-page-000001", (50, 50, 550, 95), "Full Width Title", avg_font_size=15.0, is_bold=True),
+        psp.TextBlock("l1", 1, "pdf-page-000001", (50, 130, 280, 280), "Left upper 1."),
+        psp.TextBlock("l2", 1, "pdf-page-000001", (50, 300, 280, 440), "Left upper 2."),
+        psp.TextBlock("r1", 1, "pdf-page-000001", (315, 130, 545, 280), "Right upper 1."),
+        psp.TextBlock("r2", 1, "pdf-page-000001", (315, 300, 545, 440), "Right upper 2."),
+        psp.TextBlock("fig", 1, "pdf-page-000001", (55, 470, 540, 550), "Figure 1: Wide barrier.", role="caption"),
+        psp.TextBlock("l3", 1, "pdf-page-000001", (50, 580, 280, 690), "Left lower 3."),
+        psp.TextBlock("r3", 1, "pdf-page-000001", (315, 580, 545, 690), "Right lower 3."),
+    )
+    ordered_2, unc_2 = psp.xy_cut_order_with_diagnostics(tuple(reversed(blocks_2col)), 600.0, 800.0)
+    assert unc_2 is False
+    assert [b.block_id for b in ordered_2] == ["title", "l1", "l2", "r1", "r2", "fig", "l3", "r3"]
+    assert [b.reading_order for b in ordered_2] == list(range(len(ordered_2)))
+
+    # 3-column with wide title + aligned row gaps + wide table barrier
+    blocks_3col = (
+        psp.TextBlock("t", 1, "pdf-page-000001", (40, 40, 560, 85), "Three-Column Paper", avg_font_size=15.0),
+        psp.TextBlock("c1_a", 1, "pdf-page-000001", (40, 110, 195, 220), "C1 A."),
+        psp.TextBlock("c1_b", 1, "pdf-page-000001", (40, 240, 195, 340), "C1 B."),
+        psp.TextBlock("c2_a", 1, "pdf-page-000001", (215, 110, 370, 220), "C2 A."),
+        psp.TextBlock("c2_b", 1, "pdf-page-000001", (215, 240, 370, 340), "C2 B."),
+        psp.TextBlock("c3_a", 1, "pdf-page-000001", (390, 110, 555, 220), "C3 A."),
+        psp.TextBlock("c3_b", 1, "pdf-page-000001", (390, 240, 555, 340), "C3 B."),
+        psp.TextBlock("tbl_bar", 1, "pdf-page-000001", (45, 370, 555, 450), "Table 1. Full width barrier.", role="caption"),
+    )
+    ordered_3, _ = psp.xy_cut_order_with_diagnostics(tuple(reversed(blocks_3col)), 600.0, 800.0)
+    assert [b.block_id for b in ordered_3] == ["t", "c1_a", "c1_b", "c2_a", "c2_b", "c3_a", "c3_b", "tbl_bar"]
+
+    # Pure single-column counterexample stays strict top-to-bottom
+    single_col = (
+        psp.TextBlock("s3", 1, "pdf-page-000001", (70, 400, 520, 480), "Third paragraph."),
+        psp.TextBlock("s1", 1, "pdf-page-000001", (70, 80, 520, 150), "First heading."),
+        psp.TextBlock("s2", 1, "pdf-page-000001", (70, 180, 520, 360), "Second paragraph."),
+    )
+    ordered_1, _ = psp.xy_cut_order_with_diagnostics(single_col, 600.0, 800.0)
+    assert [b.block_id for b in ordered_1] == ["s1", "s2", "s3"]
+
+
+def test_two_axis_preflight_permissions_and_encryption(tmp_path: Path) -> None:
+    """Verify dual-axis preflight distinguishes allowed/denied owner restrictions, user passwords, and corrupt PDFs."""
+    import io
+    import pypdf
+
+    raw_pdf = _build_minimal_pdf([_pdf_text("F1", 11, 72, 700, "Confidential scientific measurement 42.5.")])
+
+    # Owner encrypted, extract ALLOWED -> unlocks with empty password and parses cleanly
+    owner_ok_pdf = tmp_path / "owner_ok.pdf"
+    wr_ok = pypdf.PdfWriter()
+    wr_ok.append_pages_from_reader(pypdf.PdfReader(io.BytesIO(raw_pdf)))
+    wr_ok.encrypt("", "owner_secret", permissions_flag=pypdf.constants.UserAccessPermissions.EXTRACT)
+    with owner_ok_pdf.open("wb") as fh:
+        wr_ok.write(fh)
+    res_ok = psp.parse_pdf_file(owner_ok_pdf, case_id="pref-owner-ok", enable_ocr=False)
+    assert res_ok["preflight"]["auth_status"] == "UNLOCKED_EMPTY_USER_PASSWORD"
+    assert res_ok["preflight"]["extract_permission"] == "ALLOWED"
+    assert "42.5" in res_ok["markdown"]
+    assert vp.verify_result_payload(res_ok)[0]
+
+    # Owner encrypted, extract DENIED -> MUST NOT bypass via OCR
+    owner_denied_pdf = tmp_path / "owner_denied.pdf"
+    wr_denied = pypdf.PdfWriter()
+    wr_denied.append_pages_from_reader(pypdf.PdfReader(io.BytesIO(raw_pdf)))
+    wr_denied.encrypt("", "owner_secret", permissions_flag=pypdf.constants.UserAccessPermissions.PRINT)
+    with owner_denied_pdf.open("wb") as fh:
+        wr_denied.write(fh)
+    res_denied = psp.parse_pdf_file(owner_denied_pdf, case_id="pref-owner-denied", enable_ocr=True)
+    assert res_denied["preflight"]["extract_permission"] == "DENIED"
+    assert res_denied["status"] == "permission_denied"
+    assert "Confidential" not in res_denied["markdown"]
+    assert res_denied["ocr_shadow"] == []
+    assert vp.verify_result_payload(res_denied)[0]
+
+    # User password encrypted: missing / invalid / valid
+    user_pdf = tmp_path / "user_locked.pdf"
+    wr_u = pypdf.PdfWriter()
+    wr_u.append_pages_from_reader(pypdf.PdfReader(io.BytesIO(raw_pdf)))
+    wr_u.encrypt("pass-abc", "owner-xyz")
+    with user_pdf.open("wb") as fh:
+        wr_u.write(fh)
+    assert psp.parse_pdf_file(user_pdf, case_id="u-req", enable_ocr=False)["preflight"]["auth_status"] == "PASSWORD_REQUIRED"
+    assert psp.parse_pdf_file(user_pdf, case_id="u-bad", password="wrong", enable_ocr=False)["preflight"]["auth_status"] == "PASSWORD_INVALID"
+    u_ok = psp.parse_pdf_file(user_pdf, case_id="u-ok", password="pass-abc", enable_ocr=False)
+    assert u_ok["preflight"]["auth_status"] == "UNLOCKED_USER_PASSWORD"
+    assert "Confidential" in u_ok["markdown"]
+    assert vp.verify_result_payload(u_ok)[0]
+
+
+def test_text_health_v2_short_block_tounicode_zero_nfkc_and_quarantine() -> None:
+    """Verify §4.3 heuristic gating, benign missing ToUnicode guard, Zero-NFKC symbols, and native confidence=None."""
+    # Benign missing /ToUnicode (font_risk=1.0, clean glyphs) -> warning SUSPECT, NOT quarantined
+    benign = psp.assess_text_health("Clean text with standard glyph values and equations a + b = c.", font_risk=1.0)
+    assert benign.healthy is True
+    assert benign.verification_state == "SUSPECT"
+    assert benign.score == 80.0
+
+    # Short clean block <= 20 non-space chars -> INCONCLUSIVE_SHORT_BLOCK
+    short_blk = psp.assess_text_health("1. Methods")
+    assert short_blk.healthy is True
+    assert short_blk.verification_state == "INCONCLUSIVE_SHORT_BLOCK"
+    assert short_blk.score is None
+
+    # Localized quarantine keeps raw_text=None & normalized_text=None while preserving healthy Zero-NFKC neighbor
+    scientific_txt = "Measured concentration α = 3.2 μmol/L (±0.04, 10⁻⁶ H₂O), temperature −5 °C²."
+    pg = psp.PageLayout(
+        1,
+        "pdf-page-000001",
+        600.0,
+        800.0,
+        blocks=(
+            psp.TextBlock("clean_greek", 1, "pdf-page-000001", (60, 100, 520, 160), scientific_txt),
+            psp.TextBlock("bad_cmap", 1, "pdf-page-000001", (60, 200, 520, 260), "Bad \ue001\ue002\ufffd (cid:42) glyphs"),
+        ),
+    )
+    res = psp.run_parsing_pipeline_on_layouts([pg], case_id="health-v2")
+    by_id = {b["block_id"]: b for b in res["blocks"]}
+    clean_b = by_id["clean_greek"]
+    bad_b = by_id["bad_cmap"]
+
+    assert clean_b["confidence"] is None
+    assert clean_b["verification_state"] == "NATIVE_UNVERIFIED"
+    assert clean_b["raw_text"] == scientific_txt
+    assert "μmol/L" in clean_b["markdown_text"] if "markdown_text" in clean_b else "μmol/L" in res["markdown"]
+    for sym in ("α", "μ", "±", "−", "H₂O", "10⁻⁶", "²"):
+        assert sym in res["markdown"]
+
+    assert bad_b["verification_state"] == "QUARANTINED"
+    assert bad_b["raw_text"] is None
+    assert bad_b["normalized_text"] is None
+    assert bad_b["quarantine"] is not None
+    assert bad_b["quarantine"]["score_kind"] == "ROUTING_HEURISTIC_NOT_PROBABILITY"
+    assert "\\ue001" in bad_b["quarantine"]["raw_text_escaped"]
+    assert vp.verify_result_payload(res)[0]
+
+
+def test_tables_v2_cell_matrix_html_same_page_stitch_and_gates(tmp_path: Path) -> None:
+    """Verify cells matrix, HTML roundtrip, same-page cross-column stitching, duplicate audit, and negative gates."""
+    t_left = psp.TableSnapshot(
+        page=1,
+        physical_page_id="pdf-page-000001",
+        bbox=(50.0, 520.0, 280.0, 740.0),
+        columns=((55.0, 530.0, 125.0, 730.0), (140.0, 530.0, 220.0, 730.0), (230.0, 530.0, 275.0, 730.0)),
+        cells=(
+            ("Variant", "Score", "Time"),
+            ("Base", "70.0 ± 0.3", "10.0"),
+            ("Abl", "75.2 [74.1, 76.3]", "9.1"),
+        ),
+        cell_boxes=(
+            ((55.0, 530.0, 125.0, 560.0), (140.0, 530.0, 220.0, 560.0), (230.0, 530.0, 275.0, 560.0)),
+            ((55.0, 580.0, 125.0, 620.0), (140.0, 580.0, 220.0, 620.0), (230.0, 580.0, 275.0, 620.0)),
+            ((55.0, 640.0, 125.0, 690.0), (140.0, 640.0, 220.0, 690.0), (230.0, 640.0, 275.0, 690.0)),
+        ),
+        page_width=600.0,
+        page_height=800.0,
+        table_index=0,
+        caption="Table 2. Cross-column table.",
+        table_label="Table 2",
+        extraction_method="booktabs_vector",
+        header_row_count_hint=1,
+    )
+    t_right = psp.TableSnapshot(
+        page=1,
+        physical_page_id="pdf-page-000001",
+        bbox=(315.0, 70.0, 545.0, 240.0),
+        columns=((320.0, 80.0, 390.0, 230.0), (405.0, 80.0, 485.0, 230.0), (495.0, 80.0, 540.0, 230.0)),
+        cells=(
+            ("Variant", "Score", "Time"),
+            ("Ours", "88.9 ± 0.2", "7.4"),
+        ),
+        cell_boxes=(
+            ((320.0, 80.0, 390.0, 120.0), (405.0, 80.0, 485.0, 120.0), (495.0, 80.0, 540.0, 120.0)),
+            ((320.0, 140.0, 390.0, 190.0), (405.0, 140.0, 485.0, 190.0), (495.0, 140.0, 540.0, 190.0)),
+        ),
+        page_width=600.0,
+        page_height=800.0,
+        table_index=1,
+        caption="Table 2 (continued)",
+        table_label="Table 2",
+        extraction_method="booktabs_vector",
+        header_row_count_hint=1,
+    )
+    pg = psp.PageLayout(
+        1,
+        "pdf-page-000001",
+        600.0,
+        800.0,
+        blocks=(
+            psp.TextBlock("b1", 1, "pdf-page-000001", (50.0, 80.0, 280.0, 180.0), "1. Experiments"),
+            psp.TextBlock("c1", 1, "pdf-page-000001", (50.0, 495.0, 280.0, 515.0), "Table 2. Cross-column table.", role="caption"),
+        ),
+        tables=(t_left, t_right),
+    )
+    res = psp.run_parsing_pipeline_on_layouts([pg], case_id="tbl-v2")
+    structure_obj = psp.build_structure_payload(res)
+    md_text = res["markdown"]
+
+    ok_full, errs_full, _ = vp.verify_result_payload(res, structure=structure_obj, markdown=md_text)
+    assert ok_full, f"Verification failed: {errs_full}"
+    assert len(res["stitched_tables"]) == 1
+    st = res["stitched_tables"][0]
+    assert "<table" in st["html"]
+    assert psp._verify_html_table_roundtrip(st["html"], [tuple(r) for r in st["header_rows"] + st["rows"]]) is True
+    assert any("html_rt=True" in pc["detail"] and pc["passed"] for pc in st["stitch_audit"]["post_checks"])
+    assert len(st["stitch_audit"]["removed_duplicate_rows"]) == 1
+    assert any(c["header_path"] == ["Score"] and "70.0 ± 0.3" in c["raw_text"] for c in st["cells"])
+
+    # Illustrative example must also pass strict v2 verification
+    ex_payload = json.loads((REPO_ROOT / "references" / "illustrative_example.json").read_text(encoding="utf-8"))
+    ok_ex, errs_ex, _ = vp.verify_result_payload(ex_payload)
+    assert ok_ex, f"Illustrative example failed v2 gates: {errs_ex}"
+
+    # Counterexample 1: Broken markdown anchor coverage
+    ok_md_bad, errs_md_bad, _ = vp.verify_result_payload(res, structure=structure_obj, markdown="# Broken without anchors")
+    assert not ok_md_bad
+    assert any("markdown_missing_block_anchor" in e for e in errs_md_bad)
+
+    # Counterexample 2: model_requests > 4 rejected
+    bad_req = json.loads(json.dumps(res))
+    bad_req["execution"]["model_requests"] = 5
+    ok_req_bad, errs_req_bad, _ = vp.verify_result_payload(bad_req)
+    assert not ok_req_bad
+    assert any("model_requests_exceeded" in e for e in errs_req_bad)
+
+    # Counterexample 3: Quarantined block leaking raw_text rejected
+    bad_q = json.loads(json.dumps(res))
+    bad_q["blocks"].append({
+        "block_id": "q_leak",
+        "page": 1,
+        "physical_page_id": "pdf-page-000001",
+        "bbox": [60.0, 200.0, 250.0, 240.0],
+        "reading_order": len(bad_q["blocks"]),
+        "extraction_method": "pdfplumber_layout",
+        "verification_state": "QUARANTINED",
+        "health_status": "corrupted",
+        "raw_text": "LEAKED",
+        "normalized_text": None,
+        "text": "[QUARANTINED:q_leak]",
+    })
+    ok_q_bad, errs_q_bad, _ = vp.verify_result_payload(bad_q)
+    assert not ok_q_bad
+    assert any("quarantined_block_leaked_raw_text" in e for e in errs_q_bad)
+
+    # Counterexample 4: Fabricated HUMAN_VERIFIED on native block rejected
+    bad_hv = json.loads(json.dumps(res))
+    bad_hv["blocks"][0]["verification_state"] = "HUMAN_VERIFIED"
+    ok_hv_bad, errs_hv_bad, _ = vp.verify_result_payload(bad_hv)
+    assert not ok_hv_bad
+    assert any("native_block_falsely_human_verified" in e for e in errs_hv_bad)
+
+
+def test_budget_checkpoint_repeatability_and_offline_eval_suite(tmp_path: Path) -> None:
+    """Verify DeadlineBudget SKIPPED_BUDGET, checkpoint.jsonl, CLI artifact emission, identical content_sha256, and A01-A11 eval."""
+    class _StubAvailableOcr:
+        name = "stub_ocr"
+        def is_available(self) -> bool:
+            return True
+        def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: tuple[float, float, float, float] | None = None) -> psp.OcrPage:
+            return psp.OcrPage(page=page, text="should-be-skipped", engine_name=self.name, physical_page_id=f"pdf-page-{page:06d}")
+
+    scanned_pg = psp.PageLayout(
+        1,
+        "pdf-page-000001",
+        600.0,
+        800.0,
+        blocks=(),
+        images=(psp.ImageRegion("img1", 1, "pdf-page-000001", (50.0, 80.0, 540.0, 720.0), width_px=1200, height_px=1600),),
+    )
+    dummy_pdf = tmp_path / "scan_stub.pdf"
+    dummy_pdf.write_bytes(_build_minimal_pdf([""]))
+    expired_budget = psp.DeadlineBudget(soft_seconds=0.0, hard_seconds=720.0, started_monotonic=0.0)
+    work_dir = tmp_path / "work"
+    r1 = psp.run_parsing_pipeline_on_layouts(
+        [scanned_pg],
+        pdf_path=dummy_pdf,
+        ocr_engine=_StubAvailableOcr(),
+        case_id="budget-test",
+        budget=expired_budget,
+        work_dir=work_dir,
+    )
+    r2 = psp.run_parsing_pipeline_on_layouts(
+        [scanned_pg],
+        pdf_path=dummy_pdf,
+        ocr_engine=_StubAvailableOcr(),
+        case_id="budget-test",
+        budget=expired_budget,
+    )
+    assert any(d["code"] == "SKIPPED_BUDGET" for d in r1["degradations"])
+    assert any(item["failure_reason"] == "SKIPPED_BUDGET" for item in r1["ocr_shadow"])
+    assert (work_dir / "checkpoint.jsonl").is_file()
+    assert r1["execution"]["content_sha256"] == r2["execution"]["content_sha256"]
+    assert vp.verify_result_payload(r1)[0]
+
+    # Verify CLI --structure-out, --md-out, --work-dir emission & full verify_parse.main gate
+    cli_pdf = tmp_path / "cli_v2.pdf"
+    cli_pdf.write_bytes(_build_minimal_pdf([_pdf_text("F2", 12, 60, 720, "1. Overview") + _pdf_text("F1", 10, 60, 680, "Atomic artifacts verified.")]))
+    res_out = tmp_path / "cli_result.json"
+    md_out = tmp_path / "cli_parsed.md"
+    struct_out = tmp_path / "cli_structure.json"
+    cli_work = tmp_path / "cli_work"
+    assert psp.main([
+        "--pdf", str(cli_pdf),
+        "--out", str(res_out),
+        "--md-out", str(md_out),
+        "--structure-out", str(struct_out),
+        "--work-dir", str(cli_work),
+        "--no-ocr",
+    ]) == 0
+    assert (cli_work / "checkpoint.jsonl").is_file()
+    assert vp.main(["--result", str(res_out), "--structure", str(struct_out), "--md", str(md_out)]) == 0
+
+    # Full A01-A11 + reading-order ablation offline benchmark must pass 100%
+    bench = ep.run_offline_benchmark(tmp_path / "bench")
+    assert bench["ok"] is True
+    assert bench["fault_injection_summary"]["total"] == 11
+    assert bench["fault_injection_summary"]["passed"] == 11
+    assert bench["reading_order_ablation"]["skill_v2_full"]["cross_column_interleave_rate"] == 0.0
+    assert bench["reading_order_ablation"]["skill_v2_full"]["successor_pair_f1"] == 1.0
+
+
+def test_table_filtered_contiguous_reading_order_and_suspect_symbol_contract() -> None:
+    """Verify table filtering keeps reading_order contiguous and 3-tier SUSPECT math symbol defect vs unlogged counterexample."""
+    tbl = psp.TableSnapshot(
+        page=1,
+        physical_page_id="pdf-page-000001",
+        bbox=(50.0, 200.0, 520.0, 360.0),
+        columns=((60.0, 210.0, 240.0, 350.0), (260.0, 210.0, 500.0, 350.0)),
+        cells=(("Metric", "Value"), ("F1", "92.1")),
+        cell_boxes=(((60.0, 210.0, 240.0, 260.0), (260.0, 210.0, 500.0, 260.0)), ((60.0, 280.0, 240.0, 340.0), (260.0, 280.0, 500.0, 340.0))),
+        page_width=600.0,
+        page_height=800.0,
+        table_index=0,
+        caption="Table 1. Regression fixture.",
+        table_label="Table 1",
+        header_row_count_hint=1,
+    )
+    long_prose_with_cid = (
+        "Multi-head attention projects queries, keys, and values across subspaces to stabilize gradients "
+        "during sequence modeling over long horizons. For components q and k with zero mean and unit variance, "
+        "the inner product scales as (cid:80) q_i k_i over i=1..d_k, motivating inverse square-root normalization "
+        "before applying softmax weights across every layer in the encoder and decoder stacks."
+    )
+    pg = psp.PageLayout(
+        1,
+        "pdf-page-000001",
+        600.0,
+        800.0,
+        blocks=(
+            psp.TextBlock("intro", 1, "pdf-page-000001", (50.0, 60.0, 540.0, 140.0), "1. Model Architecture"),
+            psp.TextBlock("t_cell_1", 1, "pdf-page-000001", (60.0, 215.0, 230.0, 255.0), "Metric", role="table"),
+            psp.TextBlock("t_cell_2", 1, "pdf-page-000001", (265.0, 285.0, 490.0, 335.0), "92.1", role="table"),
+            psp.TextBlock("math_para", 1, "pdf-page-000001", (50.0, 400.0, 540.0, 560.0), long_prose_with_cid),
+        ),
+        tables=(tbl,),
+    )
+    res = psp.run_parsing_pipeline_on_layouts([pg], case_id="regression-real-pdf")
+    orders = [b["reading_order"] for b in res["blocks"]]
+    assert orders == list(range(len(res["blocks"])))
+
+    math_blk = next(b for b in res["blocks"] if b["block_id"] == "math_para")
+    assert math_blk["health_status"] == "warning"
+    assert math_blk["verification_state"] == "SUSPECT"
+    assert math_blk["raw_text"] == long_prose_with_cid
+    assert any(u["code"] == "partial_symbol_encoding_suspect" and u["block_id"] == "math_para" for u in res["uncertainty"])
+
+    ok_res, errs_res, warns_res = vp.verify_result_payload(res, structure=psp.build_structure_payload(res), markdown=res["markdown"])
+    assert ok_res, f"Unexpected errors: {errs_res}"
+    assert any("suspect_block_has_isolated_glyph_defect:math_para" in w for w in warns_res)
+
+    # Counterexample: stripping the uncertainty/unreliable_regions audit entry must hard-fail verification
+    unlogged = json.loads(json.dumps(res))
+    unlogged["uncertainty"] = []
+    unlogged["unreliable_regions"] = []
+    ok_unlogged, errs_unlogged, _ = vp.verify_result_payload(unlogged)
+    assert not ok_unlogged
+    assert any("silent_encoding_corruption_in_healthy_block:math_para" in e for e in errs_unlogged)
+
 

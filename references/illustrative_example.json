@@ -2,6 +2,13 @@
   "_comment": "ILLUSTRATIVE SCHEMA EXAMPLE ONLY — NOT an official benchmark case or fabricated test result.",
   "case_id": "illustrative-example-000",
   "status": "partial_with_honest_annotations",
+  "preflight": {
+    "auth_status": "OPEN",
+    "extract_permission": "ALLOWED",
+    "content_axis": "MIXED_TEXT_AND_IMAGE",
+    "is_encrypted": false,
+    "page_count": 2
+  },
   "sources": [
     {
       "page": 1,
@@ -10,7 +17,8 @@
       "section_path": ["1. Introduction"],
       "bbox": [72.0, 96.0, 290.0, 184.0],
       "extraction_method": "pdfplumber_layout",
-      "confidence": 0.98
+      "verification_state": "NATIVE_UNVERIFIED",
+      "confidence": null
     },
     {
       "page": 2,
@@ -19,7 +27,69 @@
       "section_path": ["2. Results"],
       "bbox": [68.0, 82.0, 524.0, 310.0],
       "extraction_method": "booktabs_vector",
-      "confidence": 0.96
+      "verification_state": "NATIVE_UNVERIFIED",
+      "confidence": null
+    }
+  ],
+  "blocks": [
+    {
+      "block_id": "p1_b01",
+      "page": 1,
+      "physical_page_id": "pdfobj:12",
+      "bbox": [72.0, 96.0, 290.0, 184.0],
+      "reading_order": 0,
+      "section_path": ["1. Introduction"],
+      "role": "body",
+      "extraction_method": "pdfplumber_layout",
+      "confidence": null,
+      "verification_state": "NATIVE_UNVERIFIED",
+      "health_status": "healthy",
+      "health_detail": "",
+      "raw_text": "Illustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.",
+      "normalized_text": "Illustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.",
+      "text": "Illustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.",
+      "quarantine": null
+    },
+    {
+      "block_id": "p2_b07",
+      "page": 2,
+      "physical_page_id": "pdfobj:18",
+      "bbox": [310.0, 520.0, 524.0, 562.0],
+      "reading_order": 0,
+      "section_path": ["2. Results"],
+      "role": "body",
+      "extraction_method": "pdfplumber_layout",
+      "confidence": null,
+      "verification_state": "QUARANTINED",
+      "health_status": "corrupted",
+      "health_detail": "pua_ratio=0.380",
+      "raw_text": null,
+      "normalized_text": null,
+      "text": "[QUARANTINED:p2_b07 pua_ratio=0.380]",
+      "quarantine": {
+        "raw_text_escaped": "Sample \\ue001\\ue002 value",
+        "health_score": 43.0,
+        "score_kind": "ROUTING_HEURISTIC_NOT_PROBABILITY",
+        "reasons": ["pua_ratio=0.380"]
+      }
+    }
+  ],
+  "noise_blocks": [
+    {
+      "block_id": "p2_h01",
+      "page": 2,
+      "physical_page_id": "pdfobj:18",
+      "bbox": [72.0, 28.0, 520.0, 44.0],
+      "role": "running_header",
+      "text": "Journal Example Series"
+    }
+  ],
+  "relations": [
+    {
+      "type": "caption_target",
+      "source_block_id": "p2_c01",
+      "target_id": "stitch_p1_to_p2_t0",
+      "page": 1
     }
   ],
   "uncertainty": [
@@ -29,7 +99,7 @@
       "physical_page_id": "pdfobj:18",
       "block_id": "p2_b07",
       "bbox": [310.0, 520.0, 524.0, 562.0],
-      "reason": "Detected PUA/CID glyphs (corrupted_ratio=0.38); isolated from healthy blocks and queued for selective OCR."
+      "reason": "Detected PUA/CID glyphs (pua_ratio=0.380); quarantined with raw_text=null while preserving healthy neighbor blocks."
     }
   ],
   "unreliable_regions": [
@@ -40,10 +110,17 @@
       "block_id": "p2_b07",
       "bbox": [310.0, 520.0, 524.0, 562.0],
       "extraction_method": "pdfplumber_layout",
-      "confidence": 0.25,
-      "detail": "ToUnicode/CID mapping incomplete on local span."
+      "confidence": null,
+      "detail": "ToUnicode/CID mapping incomplete on local span; quarantined."
     }
   ],
+  "coverage": {
+    "pages_total": 2,
+    "pages_parsed": 2,
+    "failed_pages": [],
+    "corrupted_blocks": 1,
+    "ocr_pages_attempted": 0
+  },
   "scan_coverage": {
     "total_pages": 2,
     "scanned_pages": 2,
@@ -67,6 +144,7 @@
       "source": "heading_font_cluster"
     }
   ],
+  "tables": [],
   "stitched_tables": [
     {
       "table_id": "stitch_p1_to_p2_t0",
@@ -77,9 +155,37 @@
         ["Baseline", "81.2", "79.4"],
         ["Proposed", "88.5", "87.1"]
       ],
+      "cells": [
+        {"row": 0, "col": 0, "rowspan": 1, "colspan": 1, "text": "Model", "is_header": true, "header_path": ["Model"], "sources": [{"page": 1, "row": 0, "col": 0}], "span_unresolved": false},
+        {"row": 0, "col": 1, "rowspan": 1, "colspan": 1, "text": "Metric A (%)", "is_header": true, "header_path": ["Metric A (%)"], "sources": [{"page": 1, "row": 0, "col": 1}], "span_unresolved": false},
+        {"row": 0, "col": 2, "rowspan": 1, "colspan": 1, "text": "Metric B (%)", "is_header": true, "header_path": ["Metric B (%)"], "sources": [{"page": 1, "row": 0, "col": 2}], "span_unresolved": false},
+        {"row": 1, "col": 0, "rowspan": 1, "colspan": 1, "text": "Baseline", "is_header": false, "header_path": ["Model"], "sources": [{"page": 1, "row": 1, "col": 0}], "span_unresolved": false},
+        {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "text": "81.2", "is_header": false, "header_path": ["Metric A (%)"], "sources": [{"page": 1, "row": 1, "col": 1}], "span_unresolved": false},
+        {"row": 1, "col": 2, "rowspan": 1, "colspan": 1, "text": "79.4", "is_header": false, "header_path": ["Metric B (%)"], "sources": [{"page": 1, "row": 1, "col": 2}], "span_unresolved": false},
+        {"row": 2, "col": 0, "rowspan": 1, "colspan": 1, "text": "Proposed", "is_header": false, "header_path": ["Model"], "sources": [{"page": 2, "row": 1, "col": 0}], "span_unresolved": false},
+        {"row": 2, "col": 1, "rowspan": 1, "colspan": 1, "text": "88.5", "is_header": false, "header_path": ["Metric A (%)"], "sources": [{"page": 2, "row": 1, "col": 1}], "span_unresolved": false},
+        {"row": 2, "col": 2, "rowspan": 1, "colspan": 1, "text": "87.1", "is_header": false, "header_path": ["Metric B (%)"], "sources": [{"page": 2, "row": 1, "col": 2}], "span_unresolved": false}
+      ],
+      "html": "<table><thead><tr><th>Model</th><th>Metric A (%)</th><th>Metric B (%)</th></tr></thead><tbody><tr><td>Baseline</td><td>81.2</td><td>79.4</td></tr><tr><td>Proposed</td><td>88.5</td><td>87.1</td></tr></tbody></table>",
+      "html_roundtrip_ok": true,
       "duplicate_header_rows_removed": 1,
+      "stitch_audit": {
+        "removed_duplicate_rows": [
+          {"page": 2, "row_index": 0, "cells": ["Model", "Metric A (%)", "Metric B (%)"]}
+        ]
+      },
       "post_checks_passed": true
     }
   ],
-  "markdown": "# 1. Introduction\n\n[p1_b01 | p.1 | bbox=(72.0,96.0,290.0,184.0)] Illustrative body paragraph...\n\n# 2. Results\n\n> [!WARNING] Unreliable region `p2_b07` on p.2 (`font_encoding_corrupted`, bbox=(310.0,520.0,524.0,562.0)): preserved anchor without fabricating glyphs.\n"
+  "ocr_shadow": [],
+  "execution": {
+    "soft_timeout_seconds": 600.0,
+    "hard_timeout_seconds": 720.0,
+    "final_reserve_seconds": 45.0,
+    "model_requests": 0,
+    "reading_order_uncertain": false,
+    "skipped_budget": false,
+    "content_sha256": "illustrative-non-real-sha256"
+  },
+  "markdown": "# 1. Introduction\n\n<!-- block:p1_b01 page=1 bbox=[72.0,96.0,290.0,184.0] method=pdfplumber_layout -->\nIllustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.\n\n# 2. Results\n\n<!-- block:p2_b07 page=2 bbox=[310.0,520.0,524.0,562.0] method=pdfplumber_layout -->\n> [!WARNING] Quarantined block `p2_b07` on p.2 (`font_encoding_corrupted`, bbox=(310.0,520.0,524.0,562.0)): raw broken glyphs isolated.\n"
 }

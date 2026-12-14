@@ -17,9 +17,12 @@ import argparse
 import dataclasses
 from dataclasses import dataclass, field
 import hashlib
+import html
+from html.parser import HTMLParser
 import importlib.util
 import json
 import math
+import os
 import re
 import shutil
 import statistics
@@ -44,14 +47,40 @@ BBox = tuple[float, float, float, float]
 STATUS_CODES = frozenset({
     "unreadable_pdf",
     "encrypted_password_required",
+    "permission_denied",
     "owner_restricted_opened",
     "unreadable_scanned_no_ocr",
     "ocr_shadow_unverified",
     "font_encoding_corrupted",
     "image_table_unparsed",
     "complex_formula_layout_uncertain",
+    "reading_order_uncertain",
+    "span_unresolved",
     "table_stitch_low_confidence",
     "table_stitch_rejected",
+    "skipped_budget",
+    "render_failed",
+    "ocr_failed",
+})
+
+AUTH_STATES = frozenset({
+    "UNENCRYPTED",
+    "UNLOCKED_EMPTY_USER_PASSWORD",
+    "UNLOCKED_USER_PASSWORD",
+    "UNLOCKED_OWNER_PASSWORD",
+    "PASSWORD_REQUIRED",
+    "PASSWORD_INVALID",
+    "UNSUPPORTED_ENCRYPTION",
+    "CORRUPT_PDF",
+})
+
+CONTENT_CLASSES = frozenset({
+    "NORMAL",
+    "PURE_SCAN",
+    "MIXED_SCAN",
+    "OCRED_SCAN",
+    "TEXT_LAYER_SUSPECT",
+    "EMPTY_OR_NONTEXT",
 })
 
 PREV_BOTTOM_Y_MIN = 0.68
@@ -68,9 +97,69 @@ MIN_EFFECTIVE_COLUMN_WIDTH_PT = 3.0
 MAX_OCR_PAGES = 8
 MAX_OCR_REGIONS = 12
 DEFAULT_OCR_TIMEOUT_SECONDS = 10.0
+DEFAULT_SOFT_DEADLINE_SECONDS = 600.0
+DEFAULT_HARD_DEADLINE_SECONDS = 720.0
+FINAL_RESERVE_SECONDS = 45.0
+MAX_MODEL_REQUESTS = 4
 
 _SINGLE_WORKER_LOCK = threading.Lock()
 _ACTIVE_HUNG_THREAD: threading.Thread | None = None
+
+
+@dataclass
+class DeadlineBudget:
+    """Monotonic deadline tracker enforcing soft/hard limits and finalization reserve."""
+
+    soft_seconds: float = DEFAULT_SOFT_DEADLINE_SECONDS
+    hard_seconds: float = DEFAULT_HARD_DEADLINE_SECONDS
+    final_reserve_seconds: float = FINAL_RESERVE_SECONDS
+    started_monotonic: float = field(default_factory=time.monotonic)
+    ocr_cost_history_sec: list[float] = field(default_factory=list)
+
+    def elapsed(self) -> float:
+        return max(0.0, time.monotonic() - self.started_monotonic)
+
+    def remaining_soft(self) -> float:
+        return max(0.0, self.soft_seconds - self.elapsed())
+
+    def remaining_hard(self) -> float:
+        return max(0.0, self.hard_seconds - self.elapsed())
+
+    def predicted_ocr_seconds(self, default_sec: float = 2.0) -> float:
+        if not self.ocr_cost_history_sec:
+            return default_sec
+        ordered = sorted(self.ocr_cost_history_sec)
+        idx = min(len(ordered) - 1, int(math.ceil(0.95 * len(ordered))) - 1)
+        return max(0.25, ordered[idx])
+
+    def can_afford_ocr(self, predicted_sec: float | None = None) -> bool:
+        pred = predicted_sec if predicted_sec is not None else self.predicted_ocr_seconds()
+        avail = self.remaining_soft() - self.final_reserve_seconds
+        return avail > 0.0 and (pred * 1.25) <= avail
+
+
+@dataclass(frozen=True)
+class PreflightReport:
+    """Two-axis PDF preflight: authentication/permission state + document metadata."""
+
+    auth_status: str
+    extract_permission: Literal["ALLOWED", "DENIED", "UNKNOWN"]
+    render_permission: Literal["ALLOWED", "DENIED", "UNKNOWN"]
+    legacy_status: str
+    sha256: str
+    page_count: int
+    detail: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "auth_status": self.auth_status,
+            "extract_permission": self.extract_permission,
+            "render_permission": self.render_permission,
+            "legacy_status": self.legacy_status,
+            "sha256": self.sha256,
+            "page_count": self.page_count,
+            "detail": self.detail,
+        }
 
 # ---------------------------------------------------------------------------
 # Universal Academic Patterns (Zero Journal / Case Hardcoding)
@@ -242,27 +331,42 @@ class TextBlock:
     rotation: float = 0.0
     role: str = "body"
     extraction_method: str = "synthetic"
-    confidence: float = 1.0
+    confidence: float | None = None
     health_status: str = "healthy"
     health_detail: str = ""
     section_path: tuple[str, ...] = ()
+    reading_order: int = 0
+    verification_state: str = "NATIVE_UNVERIFIED"
+    quarantine: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        is_quarantined = self.verification_state == "QUARANTINED" or self.health_status == "corrupted"
+        out: dict[str, Any] = {
             "block_id": self.block_id,
             "page": self.page,
             "physical_page_id": self.physical_page_id,
             "bbox": [round(v, 2) for v in self.bbox],
-            "text": self.text,
+            "reading_order": self.reading_order,
+            "text": "" if is_quarantined else self.text,
+            "raw_text": None if is_quarantined else self.text,
+            "normalized_text": None,
             "avg_font_size": round(self.avg_font_size, 2),
             "is_bold": self.is_bold,
             "role": self.role,
             "extraction_method": self.extraction_method,
-            "confidence": round(self.confidence, 4),
+            "confidence": round(self.confidence, 4) if self.confidence is not None else None,
+            "verification_state": "QUARANTINED" if is_quarantined else self.verification_state,
             "health_status": self.health_status,
             "health_detail": self.health_detail,
             "section_path": list(self.section_path),
         }
+        if is_quarantined:
+            out["quarantine"] = self.quarantine or {
+                "raw_text_escaped": _escape_quarantine_text(self.text),
+                "health_score": None,
+                "score_kind": "ROUTING_HEURISTIC_NOT_PROBABILITY",
+            }
+        return out
 
 
 @dataclass(frozen=True)
@@ -368,6 +472,12 @@ class PageLayout:
     tables: tuple[TableSnapshot, ...] = ()
     raw_text: str = ""
     extraction_method: str = "synthetic"
+    pdf_object_id: str = ""
+    printed_page_label: str | None = None
+    rotation: int = 0
+    font_risk: float = 0.0
+    content_class: str = "NORMAL"
+    object_tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -376,25 +486,30 @@ class TextHealthReport:
 
     healthy: bool
     status: Literal["healthy", "warning", "corrupted"]
-    score: float
+    score: float | None
     corrupted_ratio: float
     cid_count: int
     pua_count: int
     replacement_count: int
     control_count: int
     reasons: tuple[str, ...] = ()
+    verification_state: str = "NATIVE_UNVERIFIED"
+    signals: tuple[tuple[str, float], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "healthy": self.healthy,
             "status": self.status,
-            "score": round(self.score, 4),
+            "score": round(self.score, 2) if self.score is not None else None,
+            "score_kind": "ROUTING_HEURISTIC_NOT_PROBABILITY",
+            "verification_state": self.verification_state,
             "corrupted_ratio": round(self.corrupted_ratio, 4),
             "cid_count": self.cid_count,
             "pua_count": self.pua_count,
             "replacement_count": self.replacement_count,
             "control_count": self.control_count,
             "reasons": list(self.reasons),
+            "signals": {k: round(v, 4) for k, v in self.signals},
         }
 
 
@@ -414,13 +529,45 @@ def _is_pua_char(ch: str) -> bool:
 
 def _is_bad_control_char(ch: str) -> bool:
     cp = ord(ch)
-    return (cp < 32 and ch not in ("\t", "\n", "\r")) or cp == 0x7F
+    return (
+        (cp < 32 and ch not in ("\t", "\n", "\r"))
+        or cp == 0x7F
+        or 0xD800 <= cp <= 0xDFFF
+        or 0xFDD0 <= cp <= 0xFDEF
+        or (cp & 0xFFFF) in (0xFFFE, 0xFFFF)
+    )
 
 
-def assess_text_health(text: str, *, font_names: Sequence[str] = ()) -> TextHealthReport:
-    """Deterministically detect ToUnicode/CID, PUA, replacement, and control-char corruption."""
+def _escape_quarantine_text(text: str) -> str:
+    """Escape control and non-printable characters safely for JSON quarantine storage."""
+    out: list[str] = []
+    for ch in text:
+        if _is_bad_control_char(ch) or _is_pua_char(ch) or ch == "\ufffd":
+            out.append(f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _abnormal_script_ratio(text: str) -> float:
+    """Detect zero-width spam or long meaningless character repeats without penalizing Greek/CJK/math."""
     if not text:
-        return TextHealthReport(True, "healthy", 1.0, 0.0, 0, 0, 0, 0, ())
+        return 0.0
+    zero_width = sum(1 for ch in text if ch in ("\u200b", "\u200c", "\u200d", "\ufeff"))
+    rep_chars = sum(len(m.group(0)) for m in re.finditer(r"([^\s0-9.\-=*_])\1{6,}", text))
+    return min(1.0, (zero_width + rep_chars) / max(1, len(text)))
+
+
+def assess_text_health(
+    text: str,
+    *,
+    font_names: Sequence[str] = (),
+    font_risk: float = 0.0,
+    d_extract: float = 0.0,
+) -> TextHealthReport:
+    """Deterministically score text-layer health and isolate corrupted/suspect blocks."""
+    if not text:
+        return TextHealthReport(True, "healthy", None, 0.0, 0, 0, 0, 0, (), "INCONCLUSIVE_SHORT_BLOCK")
 
     cid_matches = _CID_TOKEN_RE.findall(text)
     cid_count = len(cid_matches)
@@ -430,8 +577,17 @@ def assess_text_health(text: str, *, font_names: Sequence[str] = ()) -> TextHeal
 
     stripped = _CID_TOKEN_RE.sub("X", text)
     non_ws_len = len(re.sub(r"\s+", "", stripped))
+    denom = max(1, non_ws_len)
     bad_tokens = cid_count + pua_count + replacement_count + control_count
-    corrupted_ratio = bad_tokens / max(1, non_ws_len)
+    corrupted_ratio = bad_tokens / denom
+
+    r_repl = min(1.0, replacement_count / denom)
+    r_pua = min(1.0, pua_count / denom)
+    r_ctrl = min(1.0, control_count / denom)
+    r_cid = min(1.0, cid_count / denom)
+    r_script = _abnormal_script_ratio(text)
+    f_risk = max(0.0, min(1.0, float(font_risk)))
+    d_ext = max(0.0, min(1.0, float(d_extract)))
 
     reasons: list[str] = []
     if cid_count:
@@ -442,49 +598,108 @@ def assess_text_health(text: str, *, font_names: Sequence[str] = ()) -> TextHeal
         reasons.append(f"replacement_fffd:{replacement_count}")
     if control_count:
         reasons.append(f"control_chars:{control_count}")
+    if r_script > 0.05:
+        reasons.append("abnormal_script_repetition")
+    if f_risk > 0.0:
+        reasons.append(f"font_risk:{f_risk:.2f}")
+    if d_ext > 0.0:
+        reasons.append(f"cross_extractor_diff:{d_ext:.2f}")
 
     lower_fonts = " ".join(font_names).lower()
     legacy_symbol_font = any(
         tok in lower_fonts for tok in ("symbol", "mtextra", "wingdings", "webdings", "zapfdingbats")
     )
-    if legacy_symbol_font and bad_tokens > 0:
-        reasons.append("legacy_symbol_font_mapping_gap")
+    if legacy_symbol_font:
+        f_risk = max(f_risk, 0.5)
+        if bad_tokens > 0 or re.fullmatch(r"[A-Za-z0-9\s]+", text.strip()):
+            reasons.append("legacy_symbol_font_mapping_gap")
 
-    if bad_tokens == 0:
-        return TextHealthReport(True, "healthy", 1.0, 0.0, 0, 0, 0, 0, ())
+    raw_s = 1.0 - (
+        2.0 * r_repl
+        + 1.5 * r_pua
+        + 2.0 * r_ctrl
+        + 2.0 * r_cid
+        + 0.5 * r_script
+        + 0.25 * d_ext
+        + 0.20 * f_risk
+    )
+    routing_score = 100.0 * max(0.0, min(1.0, raw_s))
+    signals = (
+        ("r_repl", r_repl),
+        ("r_pua", r_pua),
+        ("r_ctrl", r_ctrl),
+        ("r_cid", r_cid),
+        ("r_script", r_script),
+        ("d_extract", d_ext),
+        ("font_risk", f_risk),
+    )
 
-    is_corrupted = (
+    hard_trigger = (
         cid_count >= 2
         or pua_count >= 2
         or replacement_count >= 2
         or control_count >= 2
-        or corrupted_ratio >= 0.12
+        or (bad_tokens >= 1 and corrupted_ratio >= 0.12)
+        or (legacy_symbol_font and bad_tokens >= 1)
     )
-    if is_corrupted:
-        score = max(0.0, 1.0 - min(1.0, corrupted_ratio * 2.0))
+
+    if len(text.strip()) < 20 and not hard_trigger and bad_tokens == 0:
         return TextHealthReport(
-            healthy=False,
-            status="corrupted",
-            score=score,
+            healthy=True,
+            status="healthy",
+            score=None,
             corrupted_ratio=corrupted_ratio,
             cid_count=cid_count,
             pua_count=pua_count,
             replacement_count=replacement_count,
             control_count=control_count,
             reasons=tuple(reasons),
+            verification_state="INCONCLUSIVE_SHORT_BLOCK",
+            signals=signals,
         )
 
-    score = max(0.5, 1.0 - corrupted_ratio)
+    if hard_trigger or routing_score < 80.0:
+        return TextHealthReport(
+            healthy=False,
+            status="corrupted",
+            score=routing_score,
+            corrupted_ratio=corrupted_ratio,
+            cid_count=cid_count,
+            pua_count=pua_count,
+            replacement_count=replacement_count,
+            control_count=control_count,
+            reasons=tuple(reasons),
+            verification_state="QUARANTINED",
+            signals=signals,
+        )
+
+    if routing_score < 95.0 or bad_tokens > 0:
+        return TextHealthReport(
+            healthy=True,
+            status="warning",
+            score=routing_score,
+            corrupted_ratio=corrupted_ratio,
+            cid_count=cid_count,
+            pua_count=pua_count,
+            replacement_count=replacement_count,
+            control_count=control_count,
+            reasons=tuple(reasons),
+            verification_state="SUSPECT",
+            signals=signals,
+        )
+
     return TextHealthReport(
         healthy=True,
-        status="warning",
-        score=score,
+        status="healthy",
+        score=routing_score,
         corrupted_ratio=corrupted_ratio,
         cid_count=cid_count,
         pua_count=pua_count,
         replacement_count=replacement_count,
         control_count=control_count,
         reasons=tuple(reasons),
+        verification_state="NATIVE_UNVERIFIED",
+        signals=signals,
     )
 
 
@@ -631,13 +846,72 @@ def _detect_margin_line_number_blocks(page: PageLayout) -> set[str]:
     return marked
 
 
+def _parse_roman_int(token: str) -> int | None:
+    s = token.strip().lower()
+    if not s or not re.fullmatch(r"[ivxlcdm]{1,6}", s):
+        return None
+    vals = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = vals[ch]
+        total = total - v if v < prev else total + v
+        prev = max(prev, v)
+    return total if total > 0 else None
+
+
+def _parse_standalone_page_num(text: str) -> int | None:
+    s = text.strip()
+    if not _BARE_PAGE_NUM_RE.fullmatch(s):
+        return None
+    m = re.search(r"(\d{1,4})", s)
+    if m:
+        val = int(m.group(1))
+        return val if 1 <= val <= 1899 else None
+    rom = re.sub(r"[^ivxlcdm]", "", s.lower())
+    return _parse_roman_int(rom)
+
+
+def _linear_page_num_block_ids(pages: Sequence[PageLayout]) -> set[str]:
+    """Identify standalone top/bottom margin page numbers consistent with a*page + b progression."""
+    if len(pages) < 2:
+        return set()
+    samples: list[tuple[int, int, str]] = []
+    for pg in pages:
+        h = pg.height or 1.0
+        for blk in pg.blocks:
+            txt = blk.text.strip()
+            if _CAPTION_RE.match(txt) or _EQUATION_NUM_RE.fullmatch(txt):
+                continue
+            y0n, y1n = blk.bbox[1] / h, blk.bbox[3] / h
+            if not (y1n <= 0.12 or y0n >= 0.88):
+                continue
+            val = _parse_standalone_page_num(txt)
+            if val is not None:
+                samples.append((pg.page, val, blk.block_id))
+
+    if len(samples) < 2:
+        return set()
+    # Test dominant offset b = val - a*page (for a in (1, 2))
+    best_ids: set[str] = set()
+    for slope in (1, 2):
+        offsets = Counter(val - slope * p for p, val, _ in samples)
+        best_off, cnt = offsets.most_common(1)[0]
+        if cnt >= max(2, math.ceil(0.75 * len({p for p, _, _ in samples}))):
+            matched = {bid for p, val, bid in samples if val == slope * p + best_off}
+            if len(matched) > len(best_ids):
+                best_ids = matched
+    return best_ids
+
+
 def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayout, ...]:
-    """Classify running headers/footers, line numbers, stamps, footnotes, captions, and health."""
+    """Protect captions/footnotes/formulas first, then classify noise & text-layer health."""
     if not pages:
         return ()
     total_pages = len(pages)
     body_size = compute_body_font_size(pages)
     min_repeat = 2 if total_pages <= 3 else max(2, math.ceil(0.35 * total_pages))
+    linear_pgnum_ids = _linear_page_num_block_ids(pages)
 
     top_occ: dict[str, list[tuple[int, float]]] = {}
     bot_occ: dict[str, list[tuple[int, float]]] = {}
@@ -646,7 +920,7 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
         h = pg.height or 1.0
         for blk in pg.blocks:
             txt = blk.text.strip()
-            if not txt or len(txt) > 160 or _CAPTION_RE.match(txt):
+            if not txt or len(txt) > 160 or _CAPTION_RE.match(txt) or _FOOTNOTE_START_RE.match(txt):
                 continue
             key = _norm_for_repetition(txt)
             if not key:
@@ -664,7 +938,6 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
         if len(distinct_pages) >= min_repeat:
             return True
         if total_pages >= 4 and len(distinct_pages) >= 2:
-            # Alternating odd/even page running headers appear at near-identical y across >=2 same-parity pages
             ys = [y for _, y in occ]
             if max(ys) - min(ys) <= 0.025 and (
                 len([p for p in distinct_pages if p % 2 == 0]) >= 2
@@ -691,54 +964,64 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
             x0n, x1n = blk.bbox[0] / w, blk.bbox[2] / w
             key = _norm_for_repetition(txt)
 
-            # Health assessment
             font_names = [sp.font_name for ln in blk.lines for sp in ln.spans if sp.font_name]
-            health = assess_text_health(txt, font_names=font_names)
+            health = assess_text_health(txt, font_names=font_names, font_risk=pg.font_risk)
             health_detail = ",".join(health.reasons)
 
             role = blk.role
-            conf = blk.confidence
-
-            if blk.block_id in line_num_ids:
-                role = "line_number"
-            elif abs(blk.rotation) in (90, 270) or (
-                bh > 3.0 * max(1.0, bw) and (x1n <= 0.10 or x0n >= 0.90) and len(txt) >= 4
-            ):
-                role = "margin_stamp"
-            elif _CAPTION_RE.match(txt):
+            # Protect captions, footnotes, and display formulas BEFORE noise filters
+            if _CAPTION_RE.match(txt):
                 role = "caption"
-            elif y0n < 0.12 and y1n < 0.18 and (
-                key in rep_top or (_BARE_PAGE_NUM_RE.fullmatch(txt) and y1n <= 0.11)
-            ):
-                role = "running_header"
-            elif y1n > 0.88 and y0n > 0.82 and (
-                key in rep_bot or (_BARE_PAGE_NUM_RE.fullmatch(txt) and y0n >= 0.89)
-            ):
-                role = "running_footer"
             elif y0n >= 0.65 and (
                 _FOOTNOTE_START_RE.match(txt)
                 or (
                     blk.avg_font_size <= 0.88 * body_size
                     and (
                         _block_has_short_rule_above(blk, pg)
-                        or (y0n >= 0.80 and len(txt) <= 450)
+                        or (y0n >= 0.80 and len(txt) <= 450 and key not in rep_bot)
                     )
                 )
             ):
                 role = "footnote"
+            elif blk.block_id in line_num_ids:
+                role = "line_number"
+            elif abs(blk.rotation) in (90, 270) or (
+                bh > 3.0 * max(1.0, bw) and (x1n <= 0.10 or x0n >= 0.90) and len(txt) >= 4
+            ):
+                role = "margin_stamp"
+            elif y0n < 0.12 and y1n < 0.18 and (
+                key in rep_top
+                or blk.block_id in linear_pgnum_ids
+                or (total_pages <= 2 and _BARE_PAGE_NUM_RE.fullmatch(txt) and y1n <= 0.11)
+            ):
+                role = "running_header"
+            elif y1n > 0.88 and y0n > 0.82 and (
+                key in rep_bot
+                or blk.block_id in linear_pgnum_ids
+                or (total_pages <= 2 and _BARE_PAGE_NUM_RE.fullmatch(txt) and y0n >= 0.89)
+            ):
+                role = "running_footer"
             elif is_complex_display_formula(blk):
                 role = "display_formula"
 
+            quarantine_obj: dict[str, Any] | None = None
             if not health.healthy:
-                conf = min(conf, max(0.10, health.score))
+                quarantine_obj = {
+                    "raw_text_escaped": _escape_quarantine_text(blk.text),
+                    "health_score": round(health.score, 2) if health.score is not None else None,
+                    "score_kind": "ROUTING_HEURISTIC_NOT_PROBABILITY",
+                    "reasons": list(health.reasons),
+                }
 
             new_blocks.append(
                 dataclasses.replace(
                     blk,
                     role=role,
-                    confidence=conf,
+                    confidence=None if blk.extraction_method != "ocr" else blk.confidence,
                     health_status=health.status,
                     health_detail=health_detail,
+                    verification_state=health.verification_state,
+                    quarantine=quarantine_obj,
                 )
             )
 
@@ -765,16 +1048,17 @@ def _merge_intervals(intervals: Sequence[tuple[float, float]], *, min_gap: float
     return merged
 
 
-def xy_cut_order(
+def xy_cut_order_with_diagnostics(
     blocks: Sequence[TextBlock],
     page_width: float,
     page_height: float,
-) -> tuple[TextBlock, ...]:
-    """Sort blocks in human reading order using Recursive XY-Cut with wide-span splitting."""
+) -> tuple[tuple[TextBlock, ...], bool]:
+    """Sort blocks in reading order via Recursive XY-Cut and flag ambiguous layouts."""
     if len(blocks) <= 1:
-        return tuple(blocks)
+        return tuple(blocks), False
 
     min_x_gap = max(6.0, 0.012 * max(1.0, page_width))
+    used_ambiguous_fallback = False
 
     def _split_by_bands(
         group: list[TextBlock],
@@ -797,44 +1081,61 @@ def xy_cut_order(
         return ordered if len(ordered) == len(group) else None
 
     def _recurse(group: list[TextBlock]) -> list[TextBlock]:
+        nonlocal used_ambiguous_fallback
         if len(group) <= 1:
             return group
 
         rx0 = min(b.bbox[0] for b in group)
         rx1 = max(b.bbox[2] for b in group)
         rw = max(1.0, rx1 - rx0)
-        has_wide = any((b.bbox[2] - b.bbox[0]) >= 0.55 * rw for b in group)
-
-        # 1. Without wide-spanning blocks, split columns (X) first so aligned paragraphs read down each column.
-        if not has_wide:
-            x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
-            if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
-                return split
-
-        # 2. Horizontal Y-cuts (separates full-width banners, wide figures, column bands)
-        y_bands = _merge_intervals([(b.bbox[1], b.bbox[3]) for b in group], min_gap=0.5)
-        if (split := _split_by_bands(group, y_bands, axis=1)) is not None:
-            return split
-
-        # 3. Vertical X-cuts (even if wide blocks existed inside a single column)
-        x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
-        if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
-            return split
-
-        # 4. Wide-span block splitting (handles wide titles/figures touching column y-bounds)
         wide_blocks = sorted(
             (b for b in group if (b.bbox[2] - b.bbox[0]) >= 0.55 * rw),
             key=lambda b: b.bbox[1],
         )
-        narrow_blocks = [b for b in group if (b.bbox[2] - b.bbox[0]) < 0.52 * rw]
-        if wide_blocks and narrow_blocks:
-            pivot = wide_blocks[0]
-            above = [b for b in group if b is not pivot and ((b.bbox[1] + b.bbox[3]) / 2.0) < pivot.bbox[1]]
-            below = [b for b in group if b is not pivot and b not in above]
-            if above or below:
-                return _recurse(above) + [pivot] + _recurse(below)
+        narrow_blocks = [b for b in group if (b.bbox[2] - b.bbox[0]) < 0.55 * rw]
 
-        # 5. Slight-overhang column fallback (erode x-bounds slightly to ignore minor gutter protrusion)
+        if not wide_blocks:
+            x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
+            if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
+                return split
+        elif narrow_blocks:
+            # Partition mixed wide/narrow layouts only at wide-block Y-barriers so
+            # aligned horizontal gaps inside parallel columns never cause cross-column interleaving.
+            wide_bands = _merge_intervals([(b.bbox[1], b.bbox[3]) for b in wide_blocks], min_gap=0.5)
+            strata: list[list[TextBlock]] = [[] for _ in range(2 * len(wide_bands) + 1)]
+            for b in group:
+                yc = (b.bbox[1] + b.bbox[3]) / 2.0
+                placed = False
+                for idx, (wy0, wy1) in enumerate(wide_bands):
+                    if yc < wy0:
+                        strata[2 * idx].append(b)
+                        placed = True
+                        break
+                    if yc <= wy1:
+                        strata[2 * idx + 1].append(b)
+                        placed = True
+                        break
+                if not placed:
+                    strata[-1].append(b)
+            non_empty = [s for s in strata if s]
+            if (
+                len(non_empty) >= 2
+                and all(len(s) < len(group) for s in non_empty)
+                and sum(len(s) for s in non_empty) == len(group)
+            ):
+                ordered: list[TextBlock] = []
+                for s in non_empty:
+                    ordered.extend(_recurse(s))
+                return ordered
+
+        y_bands = _merge_intervals([(b.bbox[1], b.bbox[3]) for b in group], min_gap=0.5)
+        if (split := _split_by_bands(group, y_bands, axis=1)) is not None:
+            return split
+
+        x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
+        if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
+            return split
+
         eroded_x = [
             (min(b.bbox[0] + 3.0, (b.bbox[0] + b.bbox[2]) / 2.0), max(b.bbox[2] - 3.0, (b.bbox[0] + b.bbox[2]) / 2.0))
             for b in group
@@ -843,7 +1144,9 @@ def xy_cut_order(
         if (split := _split_by_bands(group, ex_bands, axis=0, pad=3.5)) is not None:
             return split
 
-        # 6. Deterministic top-to-bottom, left-to-right fallback
+        if len(group) >= 3:
+            # Flag ambiguity when multiple blocks overlap both in Y and X without a clean cut
+            used_ambiguous_fallback = True
         return sorted(group, key=lambda b: (round(b.bbox[1] / 6.0), b.bbox[0], b.bbox[1]))
 
     body_and_captions = [
@@ -854,7 +1157,89 @@ def xy_cut_order(
         (b for b in blocks if b.role == "footnote"),
         key=lambda b: (b.bbox[1], b.bbox[0]),
     )
-    return tuple(_recurse(body_and_captions) + footnotes)
+    noise = [
+        b for b in blocks
+        if b.role in ("running_header", "running_footer", "line_number", "margin_stamp")
+    ]
+    ordered_emitted = _recurse(body_and_captions) + footnotes
+    numbered = tuple(
+        dataclasses.replace(b, reading_order=idx)
+        for idx, b in enumerate(ordered_emitted)
+    ) + tuple(noise)
+    return numbered, used_ambiguous_fallback
+
+
+def xy_cut_order(
+    blocks: Sequence[TextBlock],
+    page_width: float,
+    page_height: float,
+) -> tuple[TextBlock, ...]:
+    """Sort blocks in human reading order using Recursive XY-Cut with wide-span splitting."""
+    ordered, _ = xy_cut_order_with_diagnostics(blocks, page_width, page_height)
+    # Return emitted blocks only when input had no noise, matching v1 contract
+    if any(b.role in ("running_header", "running_footer", "line_number", "margin_stamp") for b in blocks):
+        return tuple(b for b in ordered if b.role not in ("running_header", "running_footer", "line_number", "margin_stamp"))
+    return ordered
+
+
+def build_document_relations(pages: Sequence[PageLayout]) -> tuple[dict[str, Any], ...]:
+    """Build non-destructive DAG relations: caption_of, footnote_of, cross_page_continuation."""
+    relations: list[dict[str, Any]] = []
+    for pg in pages:
+        captions = [b for b in pg.blocks if b.role == "caption"]
+        for cap in captions:
+            best_target: str | None = None
+            best_dist = float("inf")
+            for tbl in pg.tables:
+                dist = min(abs(tbl.bbox[1] - cap.bbox[3]), abs(cap.bbox[1] - tbl.bbox[3]))
+                if _interval_overlap(cap.bbox[0], cap.bbox[2], tbl.bbox[0] - 25.0, tbl.bbox[2] + 25.0) > 0 and dist < best_dist:
+                    best_dist = dist
+                    best_target = f"p{pg.page}_t{tbl.table_index}"
+            for img in pg.images:
+                dist = min(abs(img.bbox[1] - cap.bbox[3]), abs(cap.bbox[1] - img.bbox[3]))
+                if _interval_overlap(cap.bbox[0], cap.bbox[2], img.bbox[0] - 25.0, img.bbox[2] + 25.0) > 0 and dist < best_dist:
+                    best_dist = dist
+                    best_target = img.image_id
+            if best_target is not None:
+                relations.append({
+                    "type": "caption_of",
+                    "source_id": cap.block_id,
+                    "target_id": best_target,
+                    "page": pg.page,
+                })
+
+        footnotes = [b for b in pg.blocks if b.role == "footnote"]
+        body_blocks = [b for b in pg.blocks if b.role == "body"]
+        for fn in footnotes:
+            relations.append({
+                "type": "footnote_of",
+                "source_id": fn.block_id,
+                "target_id": body_blocks[-1].block_id if body_blocks else pg.physical_page_id,
+                "page": pg.page,
+            })
+
+    for idx in range(len(pages) - 1):
+        p_cur, p_nxt = pages[idx], pages[idx + 1]
+        if p_nxt.page - p_cur.page != 1:
+            continue
+        cur_bodies = [b for b in p_cur.blocks if b.role == "body" and b.health_status != "corrupted"]
+        nxt_bodies = [b for b in p_nxt.blocks if b.role == "body" and b.health_status != "corrupted"]
+        if cur_bodies and nxt_bodies:
+            last_b, first_b = cur_bodies[-1], nxt_bodies[0]
+            txt = last_b.text.strip()
+            if (
+                txt
+                and not txt.endswith((".", "。", "?", "!", ":", "；"))
+                and last_b.section_path == first_b.section_path
+                and abs(last_b.avg_font_size - first_b.avg_font_size) <= 0.6
+            ):
+                relations.append({
+                    "type": "cross_page_continuation",
+                    "source_id": last_b.block_id,
+                    "target_id": first_b.block_id,
+                    "pages": [p_cur.page, p_nxt.page],
+                })
+    return tuple(relations)
 
 
 # ---------------------------------------------------------------------------
@@ -887,11 +1272,20 @@ def _merge_line_words_to_fragments(line_words: Sequence[WordBox]) -> list[WordBo
     if not line_words:
         return []
     heights = [max(2.0, w.bbox[3] - w.bbox[1]) for w in line_words]
-    gap_tol = max(4.5, 0.80 * statistics.median(heights))
+    med_h = statistics.median(heights)
+    gap_tol = max(4.5, 0.80 * med_h)
     frags: list[WordBox] = [line_words[0]]
     for w in line_words[1:]:
         prev = frags[-1]
-        if w.bbox[0] - prev.bbox[2] <= gap_tol:
+        gap = w.bbox[0] - prev.bbox[2]
+        # Keep ±, +/-, negative signs, and bracketed CI intervals glued inside a single cell
+        glue_math = (
+            prev.text.endswith(("±", "+/-", "["))
+            or w.text.startswith(("±", "+/-", "]"))
+            or (prev.text.rstrip().endswith(",") and "[" in prev.text and "]" not in prev.text)
+        )
+        eff_tol = max(gap_tol, 1.35 * med_h) if glue_math else gap_tol
+        if gap <= eff_tol:
             frags[-1] = WordBox(
                 text=f"{prev.text} {w.text}".strip(),
                 bbox=(
@@ -1608,8 +2002,25 @@ class StitchedTable:
     header_rows: tuple[tuple[str, ...], ...]
     grits: GriTSScore
     duplicate_header_rows_removed: int = 0
+    removed_duplicate_rows: tuple[dict[str, Any], ...] = ()
+    post_checks: tuple[PostCheckResult, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
+        cells_matrix, span_unresolved = build_table_cell_matrix(
+            self.snapshot.cells,
+            self.snapshot.cell_boxes,
+            len(self.header_rows),
+            self.snapshot.page,
+            self.snapshot.physical_page_id,
+            spans=self.snapshot.spans,
+            row_provenance=self.row_provenance,
+            table_bbox=self.snapshot.bbox,
+        )
+        html_str = _table_to_html(
+            self.header_rows,
+            self.snapshot.cells[len(self.header_rows):],
+            spans=self.snapshot.spans,
+        )
         return {
             "table_id": self.table_id,
             "source_pages": list(self.source_pages),
@@ -1625,7 +2036,10 @@ class StitchedTable:
             "caption": self.inherited_basis.caption or self.snapshot.caption,
             "header_rows": [list(r) for r in self.header_rows],
             "rows": [list(r) for r in self.snapshot.cells[len(self.header_rows):]],
+            "cells": cells_matrix,
             "spans": [s.to_dict() for s in self.snapshot.spans],
+            "span_unresolved": span_unresolved,
+            "html": html_str,
             "merged_row_count": len(self.snapshot.cells),
             "header_row_count": len(self.header_rows),
             "column_count": len(self.snapshot.columns),
@@ -1635,7 +2049,187 @@ class StitchedTable:
             "inherited_basis": self.inherited_basis.to_dict(),
             "grits": self.grits.to_dict(),
             "row_provenance": [rp.to_dict() for rp in self.row_provenance],
+            "stitch_audit": {
+                "column_mapping": [cm.next_col_index for cm in self.column_map],
+                "removed_duplicate_rows": list(self.removed_duplicate_rows),
+                "conservation_passed": True,
+                "post_checks": [pc.to_dict() for pc in self.post_checks],
+            },
         }
+
+
+class _HtmlTableRoundtripParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[str]] = []
+        self._in_row = False
+        self._in_cell = False
+        self._cur_cell: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "tr":
+            self._in_row = True
+            self.rows.append([])
+        elif tag in ("th", "td") and self._in_row:
+            self._in_cell = True
+            self._cur_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("th", "td") and self._in_cell:
+            self.rows[-1].append("".join(self._cur_cell).strip())
+            self._in_cell = False
+        elif tag == "tr":
+            self._in_row = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._cur_cell.append(data)
+
+
+def _table_to_html(
+    header_rows: Sequence[Sequence[str]],
+    data_rows: Sequence[Sequence[str | None]],
+    *,
+    spans: Sequence[TableCellSpan] = (),
+) -> str:
+    """Serialize table matrix to escaped HTML preserving verified rowspan/colspan."""
+    all_rows = [list(r) for r in header_rows] + [list(r) for r in data_rows]
+    if not all_rows:
+        return "<table></table>"
+    ncols = max((len(r) for r in all_rows), default=0)
+    span_map = {(sp.row, sp.col): sp for sp in spans}
+    covered: set[tuple[int, int]] = set()
+    for sp in spans:
+        for dr in range(sp.rowspan):
+            for dc in range(sp.colspan):
+                if dr != 0 or dc != 0:
+                    covered.add((sp.row + dr, sp.col + dc))
+
+    def _render_section(r_indices: range, tag: str) -> list[str]:
+        out_lines: list[str] = []
+        for r in r_indices:
+            row = all_rows[r]
+            cells_html: list[str] = []
+            for c in range(ncols):
+                if (r, c) in covered:
+                    continue
+                sp = span_map.get((r, c))
+                attrs = ""
+                if sp is not None:
+                    if sp.rowspan > 1:
+                        attrs += f' rowspan="{sp.rowspan}"'
+                    if sp.colspan > 1:
+                        attrs += f' colspan="{sp.colspan}"'
+                val = clean_cell(row[c] if c < len(row) else "")
+                cells_html.append(f"<{tag}{attrs}>{html.escape(val)}</{tag}>")
+            out_lines.append("<tr>" + "".join(cells_html) + "</tr>")
+        return out_lines
+
+    parts = ["<table>"]
+    n_hdr = len(header_rows)
+    if n_hdr > 0:
+        parts.append("<thead>" + "".join(_render_section(range(n_hdr), "th")) + "</thead>")
+    if n_hdr < len(all_rows):
+        parts.append("<tbody>" + "".join(_render_section(range(n_hdr, len(all_rows)), "td")) + "</tbody>")
+    parts.append("</table>")
+    return "".join(parts)
+
+
+def _verify_html_table_roundtrip(html_str: str, expected_rows: Sequence[Sequence[str | None]]) -> bool:
+    parser = _HtmlTableRoundtripParser()
+    try:
+        parser.feed(html_str)
+        parser.close()
+    except Exception:
+        return False
+    expected_tokens = Counter(clean_cell(c) for r in expected_rows for c in r if clean_cell(c))
+    parsed_tokens = Counter(clean_cell(c) for r in parser.rows for c in r if clean_cell(c))
+    return expected_tokens == parsed_tokens
+
+
+def build_table_cell_matrix(
+    cells: Sequence[Sequence[str | None]],
+    cell_boxes: Sequence[Sequence[BBox | None]],
+    header_row_count: int,
+    default_page: int,
+    default_physical_page_id: str,
+    *,
+    spans: Sequence[TableCellSpan] = (),
+    row_provenance: Sequence[RowProvenance] = (),
+    table_bbox: BBox = (0.0, 0.0, 1.0, 1.0),
+    span_evidence: str = "vector_and_alignment",
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build structured per-cell matrix with header_path, real provenance bbox, and unresolved-span flag."""
+    if not cells:
+        return [], False
+    ncols = max((len(r) for r in cells), default=0)
+    hdr_rows = [[clean_cell(c) for c in cells[r]] for r in range(min(header_row_count, len(cells)))]
+    # Build hierarchical header_path per leaf column
+    expanded_hdr = [list(r[:ncols]) + [""] * max(0, ncols - len(r)) for r in hdr_rows]
+    if len(expanded_hdr) >= 2:
+        carry = ""
+        for c in range(1, ncols):
+            if expanded_hdr[0][c]:
+                carry = expanded_hdr[0][c]
+            elif carry and expanded_hdr[1][c]:
+                expanded_hdr[0][c] = carry
+    header_paths: list[list[str]] = []
+    for c in range(ncols):
+        path: list[str] = []
+        for r in range(len(expanded_hdr)):
+            v = expanded_hdr[r][c]
+            if v and (not path or normalize_text(v) != normalize_text(path[-1])):
+                path.append(v)
+        header_paths.append(path)
+
+    span_map = {(sp.row, sp.col): sp for sp in spans}
+    covered: set[tuple[int, int]] = set()
+    for sp in spans:
+        for dr in range(sp.rowspan):
+            for dc in range(sp.colspan):
+                if dr != 0 or dc != 0:
+                    covered.add((sp.row + dr, sp.col + dc))
+
+    # Flag potential unresolved vertical span if a non-first data column has blank directly under a value
+    # while col 0 has text and no explicit rowspan covers it.
+    span_unresolved = False
+    for r in range(header_row_count + 1, len(cells)):
+        if len(cells[r]) >= 2 and not clean_cell(cells[r][0]) and clean_cell(cells[r - 1][0]) and (r - 1, 0) not in span_map:
+            span_unresolved = True
+            break
+
+    matrix: list[dict[str, Any]] = []
+    for r_idx, row in enumerate(cells):
+        rp = row_provenance[r_idx] if r_idx < len(row_provenance) else None
+        pg = rp.source_page if rp else default_page
+        pid = rp.physical_page_id if rp else default_physical_page_id
+        for c_idx in range(ncols):
+            if (r_idx, c_idx) in covered:
+                continue
+            raw_val = row[c_idx] if c_idx < len(row) else ""
+            raw_txt = clean_cell(raw_val)
+            sp = span_map.get((r_idx, c_idx))
+            c_box = (
+                cell_boxes[r_idx][c_idx]
+                if r_idx < len(cell_boxes) and c_idx < len(cell_boxes[r_idx]) and cell_boxes[r_idx][c_idx] is not None
+                else (rp.row_bbox if rp else table_bbox)
+            )
+            matrix.append({
+                "row": r_idx,
+                "column": c_idx,
+                "rowspan": sp.rowspan if sp else 1,
+                "colspan": sp.colspan if sp else 1,
+                "header_path": header_paths[c_idx] if c_idx < len(header_paths) else [],
+                "raw_text": raw_txt,
+                "sources": [{
+                    "page": pg,
+                    "physical_page_id": pid,
+                    "bbox": [round(v, 2) for v in c_box],
+                }],
+                "span_evidence": span_evidence if sp else "cell_grid_alignment",
+                "verification_state": "NATIVE_UNVERIFIED",
+            })
+    return matrix, span_unresolved
 
 
 @dataclass(frozen=True)
@@ -2039,9 +2633,66 @@ class ScientificTableStitcher:
         absorbed_first_pages: set[int] = set()
         root_override_last: dict[int, TableSnapshot] = {}
 
+        # 0. Evaluate same-page cross-column continuations (left column bottom -> right column top)
+        working_pages: dict[int, list[TableSnapshot]] = {p: list(pages.get(p, ())) for p in sorted_pages}
+        same_page_chains: list[dict[str, Any]] = []
+        for p in sorted_pages:
+            tbls = working_pages.get(p, [])
+            if len(tbls) < 2:
+                continue
+            i = 0
+            while i < len(tbls) - 1:
+                t_left, t_right = tbls[i], tbls[i + 1]
+                pw = t_left.page_width or 1.0
+                ph = t_left.page_height or 1.0
+                if (
+                    t_left.bbox[2] <= 0.53 * pw
+                    and t_right.bbox[0] >= 0.47 * pw
+                    and (t_left.bbox[3] / ph) >= PREV_BOTTOM_Y_MIN
+                    and (t_right.bbox[1] / ph) <= NEXT_TOP_Y_MAX
+                ):
+                    dec, payload = self._evaluate_pair(
+                        t_left, t_right, sections,
+                        failed_pages=failed_pages, inherited_chain=None,
+                        expected_prev_page=p, expected_next_page=p,
+                        same_page_cross_column=True,
+                    )
+                    decisions.append(dec)
+                    if dec.merged and payload is not None:
+                        ib_cc = dec.inherited_basis
+                        merged_cc = dataclasses.replace(
+                            t_left,
+                            cells=tuple(tuple(r) for r in payload["merged_cells"]),
+                            cell_boxes=tuple(tuple(b) for b in payload["merged_cell_boxes"]),
+                            caption=ib_cc.caption or t_left.caption,
+                            header_row_count_hint=len(payload["effective_header_rows"]),
+                        )
+                        tbls[i] = merged_cc
+                        tbls.pop(i + 1)
+                        same_page_chains.append({
+                            "root_page": p,
+                            "root_table_index": t_left.table_index,
+                            "root_snapshot": t_left,
+                            "merged_snapshot": merged_cc,
+                            "source_pages": [p],
+                            "physical_anchors": [
+                                (t_left.page, t_left.physical_page_id, t_left.table_index, t_left.bbox),
+                                (t_right.page, t_right.physical_page_id, t_right.table_index, t_right.bbox),
+                            ],
+                            "header_rows": payload["effective_header_rows"],
+                            "row_provenance": payload["row_provenance"],
+                            "column_map": dec.column_map,
+                            "inherited_basis": ib_cc,
+                            "decisions": [dec],
+                            "removed_duplicate_rows": payload["removed_duplicate_rows"],
+                            "post_checks": dec.post_checks,
+                        })
+                        continue
+                i += 1
+
         for idx in range(len(sorted_pages) - 1):
             prev_page, next_page = sorted_pages[idx], sorted_pages[idx + 1]
-            prev_tables, next_tables = pages.get(prev_page, ()), pages.get(next_page, ())
+            prev_tables, next_tables = working_pages.get(prev_page, []), working_pages.get(next_page, [])
             if not prev_tables or not next_tables:
                 continue
             prev_snap, next_snap = prev_tables[-1], next_tables[0]
@@ -2074,6 +2725,8 @@ class ScientificTableStitcher:
                     chain["column_map"] = decision.column_map
                     chain["inherited_basis"] = decision.inherited_basis
                     chain["decisions"].append(decision)
+                    chain["removed_duplicate_rows"].extend(payload["removed_duplicate_rows"])
+                    chain["post_checks"] = decision.post_checks
                     active_chains[next_page] = chain
                 else:
                     chain = {
@@ -2094,9 +2747,35 @@ class ScientificTableStitcher:
                         "column_map": decision.column_map,
                         "inherited_basis": decision.inherited_basis,
                         "decisions": [decision],
+                        "removed_duplicate_rows": list(payload["removed_duplicate_rows"]),
+                        "post_checks": decision.post_checks,
                     }
                     active_chains[next_page] = chain
                 absorbed_first_pages.add(next_page)
+
+        for cc in same_page_chains:
+            if cc["root_page"] not in active_chains and not any(
+                c["root_page"] == cc["root_page"] and c["root_table_index"] == cc["root_table_index"]
+                for c in active_chains.values()
+            ):
+                root_snap = cc["root_snapshot"]
+                merged_cc = cc["merged_snapshot"]
+                stitched_tables.append(
+                    StitchedTable(
+                        table_id=f"stitch_p{cc['root_page']}_col_t{cc['root_table_index']}",
+                        source_pages=tuple(cc["source_pages"]),
+                        physical_anchors=tuple(cc["physical_anchors"]),
+                        snapshot=merged_cc,
+                        row_provenance=tuple(cc["row_provenance"]),
+                        column_map=cc["column_map"],
+                        inherited_basis=cc["inherited_basis"],
+                        header_rows=tuple(cc["header_rows"]),
+                        grits=compute_grits(merged_cc.cells, root_snap.cells),
+                        duplicate_header_rows_removed=sum(d.duplicate_header_rows_removed for d in cc["decisions"]),
+                        removed_duplicate_rows=tuple(cc["removed_duplicate_rows"]),
+                        post_checks=cc["post_checks"],
+                    )
+                )
 
         seen_roots: set[tuple[int, int]] = set()
         for chain in active_chains.values():
@@ -2149,12 +2828,14 @@ class ScientificTableStitcher:
                     header_rows=tuple(chain["header_rows"]),
                     grits=compute_grits(merged_cells, root_snap.cells),
                     duplicate_header_rows_removed=removed_dup,
+                    removed_duplicate_rows=tuple(chain["removed_duplicate_rows"]),
+                    post_checks=chain["post_checks"],
                 )
             )
 
         out_pages: dict[int, tuple[TableSnapshot, ...]] = {}
         for page_num in sorted_pages:
-            orig = list(pages.get(page_num, ()))
+            orig = list(working_pages.get(page_num, ()))
             if page_num in absorbed_first_pages and orig:
                 orig = orig[1:]
             if page_num in root_override_last and orig:
@@ -2175,18 +2856,19 @@ class ScientificTableStitcher:
         inherited_chain: dict[str, Any] | None,
         expected_prev_page: int,
         expected_next_page: int,
+        same_page_cross_column: bool = False,
     ) -> tuple[PairStitchDecision, dict[str, Any] | None]:
         hard_cutoffs: list[str] = []
 
         if prev_snap.page != expected_prev_page or next_snap.page != expected_next_page:
             hard_cutoffs.append("unverified_skipped_page:page_key_mismatch")
-        if next_snap.page - prev_snap.page != 1:
+        if not same_page_cross_column and next_snap.page - prev_snap.page != 1:
             hard_cutoffs.append(f"unverified_skipped_page:gap_{prev_snap.page}_to_{next_snap.page}")
         if prev_snap.page in failed_pages or next_snap.page in failed_pages:
             hard_cutoffs.append("unverified_skipped_page:failed_page")
         if not prev_snap.physical_page_id or not next_snap.physical_page_id:
             hard_cutoffs.append("unverified_skipped_page:missing_physical_page_id")
-        elif prev_snap.physical_page_id == next_snap.physical_page_id:
+        elif not same_page_cross_column and prev_snap.physical_page_id == next_snap.physical_page_id:
             hard_cutoffs.append("unverified_skipped_page:duplicate_physical_page_id")
 
         prev_eff = _effective_column_indices(prev_snap)
@@ -2221,9 +2903,8 @@ class ScientificTableStitcher:
             hard_cutoffs.append(f"irreversible_column_mapping:col_count_{n_prev}_vs_{n_next}")
         f4 = FeatureScore("grid_structure", f4_pass, 1 if f4_pass else 0, float(n_prev) if f4_pass else 0.0, 1.0, f"effective_cols prev={n_prev} next={n_next}")
 
-        # F3: Column x alignment (IoU or high containment under monotone disjoint column order)
+        # F3: Column x alignment (for cross-column same-page continuations, compare column-local normalized intervals)
         col_ious: list[float] = []
-        col_align_scores: list[float] = []
         order_monotone = True
         col_geom_valid = True
         if f4_pass and dims_valid:
@@ -2233,19 +2914,25 @@ class ScientificTableStitcher:
                 col_geom_valid = False
                 hard_cutoffs.append("irreversible_column_mapping:missing_column_geometry")
                 min_align = 0.0
+                min_iou = 0.0
             else:
                 p_list = [iv for iv in p_ivs if iv is not None]
                 n_list = [iv for iv in n_ivs if iv is not None]
+                if same_page_cross_column:
+                    # Normalize each fragment's columns relative to its own table bbox width
+                    pw_t = max(1e-6, (prev_snap.bbox[2] - prev_snap.bbox[0]) / prev_snap.page_width)
+                    nw_t = max(1e-6, (next_snap.bbox[2] - next_snap.bbox[0]) / next_snap.page_width)
+                    px0_t = prev_snap.bbox[0] / prev_snap.page_width
+                    nx0_t = next_snap.bbox[0] / next_snap.page_width
+                    p_list = [((iv[0] - px0_t) / pw_t, (iv[1] - px0_t) / pw_t) for iv in p_list]
+                    n_list = [((iv[0] - nx0_t) / nw_t, (iv[1] - nx0_t) / nw_t) for iv in n_list]
                 pc = [(iv[0] + iv[1]) / 2.0 for iv in p_list]
                 nc = [(iv[0] + iv[1]) / 2.0 for iv in n_list]
                 if any(pc[i] >= pc[i + 1] for i in range(len(pc) - 1)) or any(nc[i] >= nc[i + 1] for i in range(len(nc) - 1)):
                     order_monotone = False
                     hard_cutoffs.append("irreversible_column_mapping:non_monotone_column_order")
                 for piv, niv in zip(p_list, n_list, strict=True):
-                    iou = interval_iou(piv, niv)
-                    cont = interval_containment(piv, niv)
-                    col_ious.append(iou)
-                    col_align_scores.append(iou if iou >= COLUMN_X_IOU_MIN else (iou if cont < COLUMN_X_CONTAINMENT_MIN else cont))
+                    col_ious.append(interval_iou(piv, niv))
                 min_iou = min(col_ious) if col_ious else 0.0
                 min_align = min(
                     1.0 if (iou >= COLUMN_X_IOU_MIN or interval_containment(piv, niv) >= COLUMN_X_CONTAINMENT_MIN) else iou
@@ -2574,6 +3261,7 @@ class ScientificTableStitcher:
     ) -> tuple[tuple[PostCheckResult, ...], bool, int, dict[str, Any]]:
         # PC2: Provable duplicate header removal only (exact full match OR exact trailing leaf header row match)
         dup_removed = 0
+        removed_duplicate_rows: list[dict[str, Any]] = []
         if next_headers_raw:
             raw_next_hdr = next_snap.cells[: len(next_headers_raw)]
             has_data_nums = bool(_extract_numeric_multiset(
@@ -2593,6 +3281,16 @@ class ScientificTableStitcher:
             )
             if (full_match or leaf_match) and not has_data_nums:
                 dup_removed = len(next_headers_raw)
+                for r_off in range(dup_removed):
+                    rb = _row_bbox_from_snapshot(next_snap, r_off)
+                    removed_duplicate_rows.append({
+                        "source_page": next_snap.page,
+                        "physical_page_id": next_snap.physical_page_id,
+                        "source_row_index": r_off,
+                        "matched_header_row_index": (len(effective_prev_headers) - 1) if leaf_match else r_off,
+                        "cells": [clean_cell(c) for c in next_headers_raw[r_off]],
+                        "source_bbox": [round(v, 2) for v in rb] if rb else None,
+                    })
                 next_kept_rows = list(next_data_rows)
                 next_kept_indices = list(next_data_indices)
                 pc2 = PostCheckResult("provable_duplicate_header_removal_only", True, f"removed {dup_removed} duplicate header row(s)")
@@ -2696,10 +3394,14 @@ class ScientificTableStitcher:
             or inherited_basis.unit is None
             or normalize_text(next_ctx["unit_hint"]) == normalize_text(inherited_basis.unit)
         )
+        html_rt_ok = _verify_html_table_roundtrip(
+            _table_to_html(effective_prev_headers, merged_cells[len(effective_prev_headers):]),
+            merged_cells,
+        )
         pc5 = PostCheckResult(
             "evidenced_caption_and_unit_inheritance",
-            anchors_ok and has_provenance and no_unit_conflict,
-            f"caption@{inherited_basis.caption_source_page}, section@{inherited_basis.section_source_page}, unit@{inherited_basis.unit_source_page}",
+            anchors_ok and has_provenance and no_unit_conflict and html_rt_ok,
+            f"caption@{inherited_basis.caption_source_page}, section@{inherited_basis.section_source_page}, unit@{inherited_basis.unit_source_page}, html_rt={html_rt_ok}",
         )
 
         post_checks = (pc1, pc2, pc3, pc4, pc5)
@@ -2712,6 +3414,7 @@ class ScientificTableStitcher:
             "next_kept_boxes": next_kept_boxes,
             "row_provenance": row_prov,
             "next_row_provenance": next_row_prov,
+            "removed_duplicate_rows": removed_duplicate_rows,
         }
 
 
@@ -2725,9 +3428,15 @@ class OcrBox:
     text: str
     bbox: BBox
     confidence: float = 0.0
+    score_kind: str = "RAW_ENGINE_SPECIFIC"
 
     def to_dict(self) -> dict[str, Any]:
-        return {"text": self.text, "bbox": [round(v, 2) for v in self.bbox], "confidence": round(self.confidence, 4)}
+        return {
+            "text": self.text,
+            "bbox": [round(v, 2) for v in self.bbox],
+            "confidence": round(self.confidence, 4),
+            "score_kind": self.score_kind,
+        }
 
 
 @dataclass(frozen=True)
@@ -2736,6 +3445,11 @@ class OcrPage:
     text: str
     boxes: tuple[OcrBox, ...] = ()
     confidence: float = 0.0
+    det_score: float | None = None
+    rec_score: float | None = None
+    score_kind: str = "RAW_ENGINE_SPECIFIC"
+    calibrated_score: float | None = None
+    dpi: int = 200
     error: str | None = None
     failure_reason: str | None = None
     engine_name: str = "unavailable"
@@ -2760,10 +3474,16 @@ class OcrPage:
     def to_dict(self) -> dict[str, Any]:
         return {
             "page": self.page,
-            "physical_page_id": self.physical_page_id or f"page:{self.page}",
+            "physical_page_id": self.physical_page_id or f"pdf-page-{self.page:06d}",
             "region_bbox": [round(v, 2) for v in self.region_bbox] if self.region_bbox else None,
             "text": self.text,
+            "boxes": [b.to_dict() for b in self.boxes],
             "confidence": round(self.confidence, 4),
+            "det_score": round(self.det_score, 4) if self.det_score is not None else None,
+            "rec_score": round(self.rec_score, 4) if self.rec_score is not None else None,
+            "score_kind": self.score_kind,
+            "calibrated_score": self.calibrated_score,
+            "dpi": self.dpi,
             "failure_reason": self.failure_reason,
             "engine_name": self.engine_name,
             "elapsed_ms": round(self.elapsed_ms, 2),
@@ -2816,6 +3536,22 @@ def _render_pdf_region_pil(path: Path, page: int, *, dpi: int, region_bbox: BBox
         pdf_doc.close()
 
 
+def _map_ocr_px_bbox_to_page(
+    u0: float,
+    v0: float,
+    u1: float,
+    v1: float,
+    *,
+    dpi: int,
+    region_bbox: BBox | None,
+) -> BBox:
+    """Back-map OCR pixel coordinates into PDF_TOP_LEFT_POINTS page coordinates."""
+    scale = 72.0 / max(72, dpi)
+    ox = region_bbox[0] if region_bbox is not None else 0.0
+    oy = region_bbox[1] if region_bbox is not None else 0.0
+    return (ox + u0 * scale, oy + v0 * scale, ox + u1 * scale, oy + v1 * scale)
+
+
 class TesseractOcrEngine:
     name: str = "tesseract_cli"
 
@@ -2833,7 +3569,6 @@ class TesseractOcrEngine:
             return OcrPage(page=page, text="", failure_reason="ocr_engine_unavailable", engine_name=self.name, region_bbox=region_bbox)
         try:
             pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox)
-            img_w, img_h = pil_img.size
         except Exception as exc:
             return OcrPage(page=page, text="", failure_reason=f"ocr_render_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
 
@@ -2857,21 +3592,25 @@ class TesseractOcrEngine:
                 if len(parts) < 12 or not parts[11].strip():
                     continue
                 try:
-                    l, t, bw, bh = float(parts[6]) / max(1, img_w), float(parts[7]) / max(1, img_h), float(parts[8]) / max(1, img_w), float(parts[9]) / max(1, img_h)
+                    u0, v0, bw, bh = float(parts[6]), float(parts[7]), float(parts[8]), float(parts[9])
                     conf = max(0.0, min(100.0, float(parts[10]))) / 100.0
                 except ValueError:
                     continue
                 word = parts[11].strip()
-                boxes.append(OcrBox(word, (l, t, l + bw, t + bh), conf))
+                mapped_box = _map_ocr_px_bbox_to_page(u0, v0, u0 + bw, v0 + bh, dpi=self._dpi, region_bbox=region_bbox)
+                boxes.append(OcrBox(word, mapped_box, conf))
                 words.append(word)
                 confs.append(conf)
+            mean_c = (sum(confs) / len(confs)) if confs else 0.0
             return OcrPage(
                 page=page,
                 text=" ".join(words),
                 boxes=tuple(boxes),
-                confidence=(sum(confs) / len(confs)) if confs else 0.0,
+                confidence=mean_c,
+                rec_score=mean_c,
+                dpi=self._dpi,
                 engine_name=self.name,
-                physical_page_id=f"page:{page}",
+                physical_page_id=f"pdf-page-{page:06d}",
                 region_bbox=region_bbox,
                 elapsed_ms=(time.perf_counter() - started) * 1000.0,
                 adapter_invoked=True,
@@ -2898,7 +3637,6 @@ class RapidOcrEngine:
             if self._runner is None:
                 self._runner = RapidOCR()
             pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox)
-            img_w, img_h = pil_img.size
             result, _ = self._runner(np.asarray(pil_img))
         except Exception as exc:
             return OcrPage(page=page, text="", failure_reason=f"ocr_execution_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
@@ -2909,19 +3647,23 @@ class RapidOcrEngine:
 
         boxes, lines, confs = [], [], []
         for poly, txt, score in result or ():
-            xs = [float(pt[0]) / max(1, img_w) for pt in poly]
-            ys = [float(pt[1]) / max(1, img_h) for pt in poly]
+            xs = [float(pt[0]) for pt in poly]
+            ys = [float(pt[1]) for pt in poly]
             conf = float(score)
-            boxes.append(OcrBox(str(txt), (min(xs), min(ys), max(xs), max(ys)), conf))
+            mapped_box = _map_ocr_px_bbox_to_page(min(xs), min(ys), max(xs), max(ys), dpi=self._dpi, region_bbox=region_bbox)
+            boxes.append(OcrBox(str(txt), mapped_box, conf))
             lines.append(str(txt))
             confs.append(conf)
+        mean_c = (sum(confs) / len(confs)) if confs else 0.0
         return OcrPage(
             page=page,
             text="\n".join(lines),
             boxes=tuple(boxes),
-            confidence=(sum(confs) / len(confs)) if confs else 0.0,
+            confidence=mean_c,
+            rec_score=mean_c,
+            dpi=self._dpi,
             engine_name=self.name,
-            physical_page_id=f"page:{page}",
+            physical_page_id=f"pdf-page-{page:06d}",
             region_bbox=region_bbox,
             elapsed_ms=elapsed_ms,
             adapter_invoked=True,
@@ -2945,38 +3687,66 @@ def run_selective_ocr_shadow(
     *,
     engine: OcrEngine,
     timeout_seconds: float = DEFAULT_OCR_TIMEOUT_SECONDS,
+    budget: DeadlineBudget | None = None,
 ) -> tuple[OcrPage, ...]:
-    """Execute bounded single-worker OCR on candidate pages or cropped bboxes."""
+    """Execute bounded single-worker OCR on candidate pages or cropped bboxes under deadline budget."""
     global _ACTIVE_HUNG_THREAD
-    capped = list(dict.fromkeys(targets))[:MAX_OCR_REGIONS]
-    if not capped:
+    deduped = list(dict.fromkeys(targets))
+    if not deduped:
         return ()
     results: list[OcrPage] = []
     page_budget_used: set[int] = set()
+    region_count = 0
     with _SINGLE_WORKER_LOCK:
-        for page_num, bbox in capped:
+        for page_num, bbox in deduped:
             if bbox is None:
                 if page_num not in page_budget_used and len(page_budget_used) >= MAX_OCR_PAGES:
                     continue
                 page_budget_used.add(page_num)
+            else:
+                if region_count >= MAX_OCR_REGIONS:
+                    continue
+                region_count += 1
+
+            if budget is not None and not budget.can_afford_ocr():
+                results.append(
+                    OcrPage(
+                        page=page_num,
+                        text="",
+                        failure_reason="SKIPPED_BUDGET",
+                        engine_name=engine.name,
+                        physical_page_id=f"pdf-page-{page_num:06d}",
+                        region_bbox=bbox,
+                        adapter_invoked=False,
+                    )
+                )
+                continue
+
             if _ACTIVE_HUNG_THREAD is not None and _ACTIVE_HUNG_THREAD.is_alive():
                 results.append(OcrPage(page=page_num, text="", failure_reason="ocr_worker_busy_after_timeout", engine_name=engine.name, region_bbox=bbox))
                 continue
             _ACTIVE_HUNG_THREAD = None
             holder: dict[str, Any] = {"res": None, "err": None}
             done = threading.Event()
+            eff_timeout = min(timeout_seconds, max(0.2, budget.remaining_hard() - budget.final_reserve_seconds)) if budget else timeout_seconds
 
             def _worker() -> None:
                 try:
-                    holder["res"] = engine.recognize(path, page_num, timeout_seconds=timeout_seconds, region_bbox=bbox)
+                    holder["res"] = engine.recognize(path, page_num, timeout_seconds=eff_timeout, region_bbox=bbox)
                 except BaseException as exc:  # noqa: BLE001
                     holder["err"] = exc
                 finally:
                     done.set()
 
+            t0 = time.monotonic()
             th = threading.Thread(target=_worker, name=f"sci-ocr-p{page_num}", daemon=True)
             th.start()
-            if not done.wait(timeout=timeout_seconds):
+            finished = done.wait(timeout=eff_timeout)
+            elapsed_s = time.monotonic() - t0
+            if budget is not None:
+                budget.ocr_cost_history_sec.append(elapsed_s)
+
+            if not finished:
                 if th.is_alive():
                     _ACTIVE_HUNG_THREAD = th
                 results.append(OcrPage(page=page_num, text="", failure_reason="ocr_timeout", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
@@ -2992,73 +3762,163 @@ def run_selective_ocr_shadow(
 
 
 # ---------------------------------------------------------------------------
-# Module 8: PDF Backend Adapters (fitz -> pdfplumber+pypdf -> pdftotext/pdfminer)
+# Module 8: PDF Backend Adapters & Two-Axis Preflight
 # ---------------------------------------------------------------------------
 
 
+def _pkg_version(mod_name: str) -> str | None:
+    if not importlib.util.find_spec(mod_name):
+        return None
+    try:
+        mod = __import__(mod_name)
+        return str(getattr(mod, "__version__", "installed"))
+    except Exception:
+        return "installed"
+
+
 def probe_environment() -> dict[str, Any]:
-    """Report available Python PDF/OCR libraries and container CLI binaries."""
+    """Report available Python PDF/OCR libraries (with versions) and container CLI binaries."""
+    libs: dict[str, Any] = {}
+    for name in ("fitz", "pdfplumber", "pypdf", "pdfminer", "pypdfium2", "rapidocr_onnxruntime", "PIL"):
+        ver = _pkg_version(name)
+        libs[name] = {"available": ver is not None, "version": ver}
     return {
-        "python_libs": {
-            name: bool(importlib.util.find_spec(name))
-            for name in ("fitz", "pdfplumber", "pypdf", "pdfminer", "pypdfium2", "rapidocr_onnxruntime", "PIL")
-        },
+        "python_libs": libs,
         "cli_tools": {
             cmd: shutil.which(cmd)
-            for cmd in ("pdftotext", "pdfinfo", "pdftoppm", "tesseract", "fc-list")
+            for cmd in ("pdftotext", "pdffonts", "pdfinfo", "pdftoppm", "tesseract", "fc-list")
         },
     }
 
 
-def classify_pdf_readability(path: Path) -> tuple[str, str | None]:
-    """Distinguish missing/broken PDF vs password-locked vs owner-restricted vs readable."""
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
+    """Two-axis PDF preflight: auth/password state + extract/render permissions + SHA-256."""
+    path = Path(path)
     if not path.is_file():
-        return "unreadable_pdf", "file_not_found"
+        return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", "", 0, "file_not_found")
+    sha = _file_sha256(path)
     try:
         header = path.read_bytes()[:1024]
         if b"%PDF-" not in header:
-            return "unreadable_pdf", "missing_pdf_header"
+            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "missing_pdf_header")
     except OSError as exc:
-        return "unreadable_pdf", f"io_error:{type(exc).__name__}"
+        return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"io_error:{type(exc).__name__}")
+
+    if importlib.util.find_spec("pypdf"):
+        try:
+            from pypdf import PasswordType, PdfReader
+            from pypdf.constants import UserAccessPermissions as UAP
+            reader = PdfReader(str(path))
+            if not reader.is_encrypted:
+                n_pages = len(reader.pages)
+                if n_pages == 0:
+                    return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages")
+                return PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages)
+
+            try:
+                pt = reader.decrypt(password)
+            except NotImplementedError:
+                return PreflightReport("UNSUPPORTED_ENCRYPTION", "DENIED", "DENIED", "encrypted_password_required", sha, 0, "unsupported_encryption")
+            except Exception:
+                return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "decrypt_corrupt")
+
+            if int(pt) == int(PasswordType.NOT_DECRYPTED):
+                auth = "PASSWORD_REQUIRED" if not password else "PASSWORD_INVALID"
+                return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower())
+
+            n_pages = len(reader.pages)
+            if int(pt) == int(PasswordType.OWNER_PASSWORD):
+                return PreflightReport("UNLOCKED_OWNER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages, "unlocked_owner_password")
+
+            uap = int(getattr(reader, "user_access_permissions", 0))
+            extract_ok = bool(uap & int(UAP.EXTRACT)) or bool(uap & int(UAP.EXTRACT_TEXT_AND_GRAPHICS))
+            render_ok = bool(uap & int(UAP.PRINT)) or bool(uap & int(UAP.PRINT_TO_REPRESENTATION))
+            extract_perm: Literal["ALLOWED", "DENIED", "UNKNOWN"] = "ALLOWED" if extract_ok else "DENIED"
+            render_perm: Literal["ALLOWED", "DENIED", "UNKNOWN"] = "ALLOWED" if render_ok else "DENIED"
+            auth_st = "UNLOCKED_USER_PASSWORD" if password else "UNLOCKED_EMPTY_USER_PASSWORD"
+            if not extract_ok:
+                return PreflightReport(auth_st, extract_perm, render_perm, "permission_denied", sha, n_pages, "extract_permission_denied")
+            return PreflightReport(auth_st, extract_perm, render_perm, "owner_restricted_opened", sha, n_pages, "empty_password_authenticated")
+        except Exception as exc:
+            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"pypdf_open_failed:{type(exc).__name__}")
 
     if importlib.util.find_spec("fitz"):
         try:
             import fitz  # type: ignore[import-not-found]
             doc = fitz.open(str(path))
             try:
+                n_pages = len(doc)
                 if doc.needs_pass:
-                    if not doc.authenticate(""):
-                        return "encrypted_password_required", "user_password_required"
-                    return "owner_restricted_opened", "empty_password_authenticated"
+                    if not doc.authenticate(password):
+                        auth = "PASSWORD_REQUIRED" if not password else "PASSWORD_INVALID"
+                        return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower())
+                    perms = int(getattr(doc, "permissions", -1))
+                    extract_ok = bool(perms & int(getattr(fitz, "PDF_PERM_COPY", 16))) if perms >= 0 else True
+                    if not extract_ok:
+                        return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "DENIED", "ALLOWED", "permission_denied", sha, n_pages, "extract_permission_denied")
+                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages)
                 if doc.is_encrypted:
-                    return "owner_restricted_opened", "owner_permissions_restricted"
-                if len(doc) == 0:
-                    return "unreadable_pdf", "zero_pages"
-                return "readable", None
+                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages)
+                if n_pages == 0:
+                    return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages")
+                return PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages)
             finally:
                 doc.close()
         except Exception as exc:
-            return "unreadable_pdf", f"fitz_open_failed:{type(exc).__name__}"
+            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"fitz_open_failed:{type(exc).__name__}")
 
-    if importlib.util.find_spec("pypdf"):
-        try:
-            from pypdf import PdfReader
-            reader = PdfReader(str(path))
-            if reader.is_encrypted:
-                try:
-                    ok = reader.decrypt("")
-                    if not ok:
-                        return "encrypted_password_required", "user_password_required"
-                    return "owner_restricted_opened", "empty_password_authenticated"
-                except Exception:
-                    return "encrypted_password_required", "decrypt_failed"
-            if len(reader.pages) == 0:
-                return "unreadable_pdf", "zero_pages"
-            return "readable", None
-        except Exception as exc:
-            return "unreadable_pdf", f"pypdf_open_failed:{type(exc).__name__}"
+    return PreflightReport("UNENCRYPTED", "UNKNOWN", "UNKNOWN", "readable", sha, 0)
 
-    return "readable", None
+
+def classify_pdf_readability(path: Path, *, password: str = "") -> tuple[str, str | None]:
+    """Backward-compatible wrapper returning `(legacy_status, detail)`."""
+    rep = preflight_pdf(path, password=password)
+    return rep.legacy_status, rep.detail
+
+
+def _inspect_pdf_font_tounicode_risk(path: Path, *, password: str = "") -> dict[int, float]:
+    """Inspect per-page PDF font dictionaries for missing /ToUnicode or risky Type3/Symbol fonts."""
+    if not importlib.util.find_spec("pypdf"):
+        return {}
+    risks: dict[int, float] = {}
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        if reader.is_encrypted:
+            reader.decrypt(password)
+        for idx, page in enumerate(reader.pages, 1):
+            res = page.get("/Resources")
+            if not res or "/Font" not in res:
+                risks[idx] = 0.0
+                continue
+            font_dict = res["/Font"].get_object()
+            page_risk = 0.0
+            for fref in font_dict.values():
+                fobj = fref.get_object()
+                subtype = str(fobj.get("/Subtype", ""))
+                base_font = str(fobj.get("/BaseFont", "")).lower()
+                has_tounicode = "/ToUnicode" in fobj
+                has_std_enc = str(fobj.get("/Encoding", "")) in ("/WinAnsiEncoding", "/MacRomanEncoding", "/StandardEncoding")
+                if any(tok in base_font for tok in ("symbol", "mtextra", "wingdings", "zapfdingbats")):
+                    page_risk = max(page_risk, 0.55 if not has_tounicode else 0.15)
+                elif subtype == "/Type3" and not has_tounicode:
+                    page_risk = max(page_risk, 0.60)
+                elif not has_tounicode and not has_std_enc and subtype == "/Type0":
+                    page_risk = max(page_risk, 0.45)
+                elif not has_tounicode:
+                    page_risk = max(page_risk, 0.20)
+            risks[idx] = page_risk
+    except Exception:
+        return {}
+    return risks
 
 
 def _group_words_to_blocks(
@@ -3129,7 +3989,7 @@ def _group_words_to_blocks(
                 avg_font_size=avg_sz,
                 is_bold=is_bold,
                 extraction_method=extraction_method,
-                confidence=0.98,
+                confidence=None,
             )
         )
     return tuple(out)
@@ -3146,17 +4006,19 @@ def _make_text_line(words: Sequence[WordBox]) -> TextLine:
     return TextLine(text=text, bbox=(bx0, by0, bx1, by1), font_size=avg_sz, is_bold=bold)
 
 
-def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     import fitz  # type: ignore[import-not-found]
+    font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
     doc = fitz.open(str(path))
     try:
         if doc.needs_pass:
-            doc.authenticate("")
+            doc.authenticate(password)
         bookmarks = tuple((str(t), int(p), int(l)) for l, t, p in doc.get_toc() if p >= 1)
         pages: list[PageLayout] = []
         for idx, page in enumerate(doc, 1):
             pw, ph = float(page.rect.width), float(page.rect.height)
-            pid = f"pdfobj:{page.xref}" if getattr(page, "xref", None) else f"page:{idx}"
+            pid = f"pdf-page-{idx:06d}"
+            obj_id = f"pdfobj:{page.xref}" if getattr(page, "xref", None) else f"page:{idx}"
             raw_dict = page.get_text("dict")
             blocks: list[TextBlock] = []
             words: list[WordBox] = []
@@ -3169,7 +4031,7 @@ def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[
                 if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
                     continue
                 if btype == 1:
-                    images.append(ImageRegion(f"p{idx}_img{len(images)+1:02d}", idx, pid, bbox, int(b.get("width", 0)), int(b.get("height", 0))))
+                    images.append(ImageRegion(f"p{idx:04d}-img{len(images)+1:04d}", idx, pid, bbox, int(b.get("width", 0)), int(b.get("height", 0))))
                     continue
                 if btype != 0:
                     continue
@@ -3203,7 +4065,7 @@ def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[
                 rot = tlines[0].rotation
                 blocks.append(
                     TextBlock(
-                        block_id=f"p{idx}_b{blk_counter:02d}",
+                        block_id=f"p{idx:04d}-b{blk_counter:04d}",
                         page=idx,
                         physical_page_id=pid,
                         bbox=bbox,
@@ -3213,6 +4075,7 @@ def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[
                         is_bold=is_bold,
                         rotation=rot,
                         extraction_method="pymupdf_dict",
+                        confidence=None,
                     )
                 )
 
@@ -3230,15 +4093,14 @@ def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[
                         vlines.append(VectorLine(float(p0.x), float(p0.y), float(p1.x), float(p1.y)))
                     elif kind == "re":
                         rect = item[1]
-                        if rect.height <= 3.5:
-                            vlines.append(VectorLine(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
-                        elif rect.width <= 3.5:
+                        if rect.height <= 3.5 or rect.width <= 3.5:
                             vlines.append(VectorLine(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
 
             pg_layout = PageLayout(
                 page=idx, physical_page_id=pid, width=pw, height=ph,
                 blocks=tuple(blocks), words=tuple(words), vector_lines=tuple(vlines),
                 images=tuple(images), raw_text=page.get_text("text") or "", extraction_method="pymupdf_dict",
+                pdf_object_id=obj_id, rotation=int(getattr(page, "rotation", 0)), font_risk=font_risks.get(idx, 0.0),
             )
             booktabs = extract_booktabs_tables_from_page(pg_layout)
             pages.append(dataclasses.replace(pg_layout, tables=booktabs))
@@ -3247,15 +4109,16 @@ def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[
         doc.close()
 
 
-def _extract_pages_with_pdfplumber(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     import pdfplumber  # type: ignore[import-not-found]
+    font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
     bookmarks: list[tuple[str, int, int]] = []
     if importlib.util.find_spec("pypdf"):
         try:
             from pypdf import PdfReader
             reader = PdfReader(str(path))
             if reader.is_encrypted:
-                reader.decrypt("")
+                reader.decrypt(password)
             outline = getattr(reader, "outline", None)
             if outline:
                 def _walk(items: Any, level: int) -> None:
@@ -3276,12 +4139,13 @@ def _extract_pages_with_pdfplumber(path: Path) -> tuple[tuple[PageLayout, ...], 
             pass
 
     pages: list[PageLayout] = []
-    with pdfplumber.open(str(path)) as pdf:
+    with pdfplumber.open(str(path), password=password or None) as pdf:
         for idx, page in enumerate(pdf.pages, 1):
             pw, ph = float(page.width), float(page.height)
             p_obj = getattr(page, "page_obj", None)
             pageid = getattr(p_obj, "pageid", None)
-            pid = f"pdfobj:{pageid}" if pageid is not None else f"page:{idx}"
+            pid = f"pdf-page-{idx:06d}"
+            obj_id = f"pdfobj:{pageid}" if pageid is not None else f"page:{idx}"
 
             raw_words = page.extract_words(extra_attrs=["fontname", "size"]) or []
             words: list[WordBox] = []
@@ -3305,9 +4169,8 @@ def _extract_pages_with_pdfplumber(path: Path) -> tuple[tuple[PageLayout, ...], 
             for img in getattr(page, "images", []) or []:
                 ib = (float(img["x0"]), float(img["top"]), float(img["x1"]), float(img["bottom"]))
                 if ib[2] > ib[0] and ib[3] > ib[1]:
-                    images.append(ImageRegion(f"p{idx}_img{len(images)+1:02d}", idx, pid, ib))
+                    images.append(ImageRegion(f"p{idx:04d}-img{len(images)+1:04d}", idx, pid, ib))
 
-            # First extract lattice tables if fully ruled
             lattice_snaps: list[TableSnapshot] = []
             try:
                 found_tbls = page.find_tables() or []
@@ -3341,47 +4204,102 @@ def _extract_pages_with_pdfplumber(path: Path) -> tuple[tuple[PageLayout, ...], 
                 blocks=blocks, words=tuple(words), vector_lines=tuple(vlines),
                 images=tuple(images), raw_text=page.extract_text() or "",
                 extraction_method="pdfplumber_layout",
+                pdf_object_id=obj_id, rotation=int(getattr(page, "rotation", 0) or 0), font_risk=font_risks.get(idx, 0.0),
             )
             booktabs = extract_booktabs_tables_from_page(pg_layout, existing_tables=lattice_snaps)
             pages.append(dataclasses.replace(pg_layout, tables=tuple(lattice_snaps) + booktabs))
     return tuple(pages), tuple(bookmarks)
 
 
-def _extract_pages_with_pypdf(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def _extract_pages_with_pypdf(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     from pypdf import PdfReader
+    font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
     reader = PdfReader(str(path))
     if reader.is_encrypted:
-        reader.decrypt("")
+        reader.decrypt(password)
     pages: list[PageLayout] = []
     for idx, page in enumerate(reader.pages, 1):
         box = page.mediabox
         pw, ph = float(box.width), float(box.height)
-        pid = f"pdfobj:{page.indirect_reference.idnum}" if getattr(page, "indirect_reference", None) else f"page:{idx}"
+        pid = f"pdf-page-{idx:06d}"
+        obj_id = f"pdfobj:{page.indirect_reference.idnum}" if getattr(page, "indirect_reference", None) else f"page:{idx}"
         raw = page.extract_text() or ""
         blocks: list[TextBlock] = []
         paras = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
         y_step = max(20.0, (ph - 100.0) / max(1, len(paras)))
         for b_i, para in enumerate(paras, 1):
             y0 = 50.0 + (b_i - 1) * y_step
-            blocks.append(TextBlock(f"p{idx}_b{b_i:02d}", idx, pid, (50.0, y0, max(60.0, pw - 50.0), min(ph, y0 + y_step - 4.0)), para, extraction_method="pypdf_text"))
-        pages.append(PageLayout(idx, pid, pw, ph, blocks=tuple(blocks), raw_text=raw, extraction_method="pypdf_text"))
+            blocks.append(TextBlock(f"p{idx}_b{b_i:02d}", idx, pid, (50.0, y0, max(60.0, pw - 50.0), min(ph, y0 + y_step - 4.0)), para, extraction_method="pypdf_text", confidence=None))
+        pages.append(PageLayout(idx, pid, pw, ph, blocks=tuple(blocks), raw_text=raw, extraction_method="pypdf_text", pdf_object_id=obj_id, font_risk=font_risks.get(idx, 0.0)))
     return tuple(pages), ()
 
 
-def extract_pdf_pages(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def extract_pdf_pages(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     """Extract raw PageLayouts using best available backend (`fitz` -> `pdfplumber` -> `pypdf`)."""
     if importlib.util.find_spec("fitz"):
-        return _extract_pages_with_fitz(path)
+        return _extract_pages_with_fitz(path, password=password)
     if importlib.util.find_spec("pdfplumber"):
-        return _extract_pages_with_pdfplumber(path)
+        return _extract_pages_with_pdfplumber(path, password=password)
     if importlib.util.find_spec("pypdf"):
-        return _extract_pages_with_pypdf(path)
+        return _extract_pages_with_pypdf(path, password=password)
     raise RuntimeError("No supported PDF backend found (fitz, pdfplumber, or pypdf required).")
 
 
 # ---------------------------------------------------------------------------
 # Module 9: End-to-End Document Orchestration & Output Contract Assembly
 # ---------------------------------------------------------------------------
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".part", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _append_checkpoint(work_dir: Path | None, record: Mapping[str, Any]) -> None:
+    if work_dir is None:
+        return
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cp_path = work_dir / "checkpoint.jsonl"
+    with cp_path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _compute_content_sha256(payload: Mapping[str, Any]) -> str:
+    stable = {
+        "status": payload.get("status"),
+        "pages": payload.get("pages"),
+        "blocks": payload.get("blocks"),
+        "noise_blocks": payload.get("noise_blocks"),
+        "tables": payload.get("tables"),
+        "stitched_tables": payload.get("stitched_tables"),
+        "sections": payload.get("sections"),
+        "uncertainty": payload.get("uncertainty"),
+        "degradations": payload.get("degradations"),
+        "markdown": payload.get("markdown"),
+    }
+    raw = json.dumps(stable, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _md_anchor_block(block_id: str, page: int, pid: str, bbox: Sequence[float], *, method: str | None = None, status: str | None = None) -> str:
+    b_str = ",".join(f"{float(v):.1f}" for v in bbox[:4])
+    extra = f"method:{method}" if method else f"status:{status or 'unknown'}"
+    return f"<!-- block:{block_id} page:{page} physical_page_id:{pid} bbox:{b_str} {extra} -->"
+
+
+def _md_anchor_table(table_id: str, source_pages: Sequence[int]) -> str:
+    p_str = f"{source_pages[0]}-{source_pages[-1]}" if len(source_pages) > 1 else str(source_pages[0])
+    return f"<!-- block:{table_id} pages:{p_str} coordinate_space:PDF_TOP_LEFT_POINTS -->"
 
 
 def _table_to_markdown(
@@ -3396,18 +4314,22 @@ def _table_to_markdown(
         return ""
     ncols = max(len(r) for r in all_rows)
     col_labels = _collapse_header_columns(headers, ncols) if headers else tuple(f"Col {i+1}" for i in range(ncols))
-    esc = lambda s: clean_cell(s).replace("|", "\\|")
+
+    def _esc(s: str | None) -> str:
+        txt = (s or "").replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "\n").replace("\r", "\n")
+        return re.sub(r"\s*\n\s*", "<br>", txt).strip()
+
     lines: list[str] = []
     if caption:
         lines.append(f"**{caption}** {provenance_tag}".strip())
     elif provenance_tag:
         lines.append(provenance_tag)
-    lines.append("| " + " | ".join(esc(h) or f"Col {i+1}" for i, h in enumerate(col_labels)) + " |")
+    lines.append("| " + " | ".join(_esc(h) or f"Col {i+1}" for i, h in enumerate(col_labels)) + " |")
     lines.append("| " + " | ".join("---" for _ in range(ncols)) + " |")
     data = rows if headers else all_rows
     for row in data:
         padded = list(row) + [""] * max(0, ncols - len(row))
-        lines.append("| " + " | ".join(esc(c) for c in padded[:ncols]) + " |")
+        lines.append("| " + " | ".join(_esc(c) for c in padded[:ncols]) + " |")
     return "\n".join(lines)
 
 
@@ -3440,6 +4362,45 @@ def _mark_blocks_inside_tables(pages: Sequence[PageLayout]) -> tuple[PageLayout,
     return tuple(out)
 
 
+def _classify_page_content_axis(pg: PageLayout, ocr_by_page: Mapping[int, Sequence[OcrPage]]) -> tuple[str, tuple[str, ...], str]:
+    """Classify per-page content axis (`NORMAL`, `PURE_SCAN`, `MIXED_SCAN`, etc.) and object tags."""
+    emitted = [
+        b for b in pg.blocks
+        if b.role not in ("running_header", "running_footer", "line_number", "margin_stamp")
+    ]
+    healthy_chars = sum(len(re.sub(r"\s+", "", b.text)) for b in emitted if b.health_status != "corrupted")
+    corrupt_blocks = sum(1 for b in emitted if b.health_status in ("corrupted", "warning"))
+    has_ocr_ok = any(o.ok and o.text.strip() for o in ocr_by_page.get(pg.page, ()))
+
+    tags: list[str] = []
+    if pg.tables:
+        tags.append("NATIVE_TABLE")
+    for b in emitted:
+        if b.role == "display_formula":
+            tags.append("RASTER_FORMULA")
+            break
+    for b in emitted:
+        if b.role == "caption" and _TABLE_LABEL_RE.search(b.text) and not pg.tables and pg.images:
+            tags.append("IMAGE_TABLE")
+            break
+    if pg.images and healthy_chars < 20:
+        tags.append("IMAGE_TEXT")
+
+    if healthy_chars < 20 and pg.images:
+        content_cls = "OCRED_SCAN" if has_ocr_ok else "PURE_SCAN"
+    elif healthy_chars < 20 and not pg.images:
+        content_cls = "EMPTY_OR_NONTEXT"
+    elif corrupt_blocks > 0 or pg.font_risk >= 0.45:
+        content_cls = "TEXT_LAYER_SUSPECT"
+    elif pg.images and any(t in ("IMAGE_TABLE", "IMAGE_TEXT") for t in tags):
+        content_cls = "MIXED_SCAN"
+    else:
+        content_cls = "NORMAL"
+
+    cov = "completed" if content_cls == "NORMAL" else ("failed" if content_cls in ("PURE_SCAN", "EMPTY_OR_NONTEXT") and not has_ocr_ok else "partial")
+    return content_cls, tuple(dict.fromkeys(tags)), cov
+
+
 def run_parsing_pipeline_on_layouts(
     pages: Sequence[PageLayout],
     *,
@@ -3448,23 +4409,53 @@ def run_parsing_pipeline_on_layouts(
     ocr_engine: OcrEngine | None = None,
     readability_status: str = "readable",
     readability_detail: str | None = None,
+    preflight: PreflightReport | None = None,
+    budget: DeadlineBudget | None = None,
+    work_dir: Path | None = None,
+    out_path: Path | None = None,
+    md_out: Path | None = None,
+    structure_out: Path | None = None,
     case_id: str = "",
     output_contract: Any = None,
 ) -> dict[str, Any]:
     """Run the pure deterministic parsing, stitching, health-check, and serialization pipeline."""
+    active_budget = budget or DeadlineBudget()
+    degradations: list[dict[str, Any]] = []
+    modifications: list[dict[str, Any]] = []
+
     # 1. Noise classification, health scoring & table-region tagging
     classified_pages = _mark_blocks_inside_tables(classify_page_noise_and_roles(pages))
 
-    # 2. Reading-order reconstruction per page (XY-Cut)
-    ordered_pages = tuple(
-        dataclasses.replace(pg, blocks=xy_cut_order(pg.blocks, pg.width, pg.height))
-        for pg in classified_pages
-    )
+    # 2. Reading-order reconstruction per page (XY-Cut + ambiguity diagnostics)
+    ordered_list: list[PageLayout] = []
+    ambiguous_pages: list[int] = []
+    for pg in classified_pages:
+        ordered_blks, is_uncertain = xy_cut_order_with_diagnostics(pg.blocks, pg.width, pg.height)
+        if is_uncertain:
+            ambiguous_pages.append(pg.page)
+        ordered_list.append(dataclasses.replace(pg, blocks=ordered_blks))
+    ordered_pages = tuple(ordered_list)
 
     # 3. Identify unreliable regions (scanned pages, corrupted text blocks, image tables, complex formulas)
     unreliable_regions: list[dict[str, Any]] = []
     ocr_targets: list[tuple[int, BBox | None]] = []
     corrupted_count = 0
+
+    for p_num in ambiguous_pages:
+        pg_obj = next((p for p in ordered_pages if p.page == p_num), None)
+        pid = pg_obj.physical_page_id if pg_obj else f"pdf-page-{p_num:06d}"
+        unreliable_regions.append({
+            "code": "reading_order_uncertain",
+            "page": p_num,
+            "physical_page_id": pid,
+            "block_id": f"p{p_num}_page",
+            "bbox": [0.0, 0.0, round(pg_obj.width, 2) if pg_obj else 1.0, round(pg_obj.height, 2) if pg_obj else 1.0],
+            "extraction_method": pg_obj.extraction_method if pg_obj else "synthetic",
+            "confidence": None,
+            "attempted_methods": [pg_obj.extraction_method if pg_obj else "xy_cut"],
+            "resolved": False,
+            "detail": "Multi-column/overlapping blocks required tie-break fallback.",
+        })
 
     for pg in ordered_pages:
         healthy_chars = sum(
@@ -3482,7 +4473,9 @@ def run_parsing_pipeline_on_layouts(
                 "block_id": f"p{pg.page}_page",
                 "bbox": [0.0, 0.0, round(pg.width, 2), round(pg.height, 2)],
                 "extraction_method": pg.extraction_method,
-                "confidence": 0.0,
+                "confidence": None,
+                "attempted_methods": [pg.extraction_method],
+                "resolved": False,
                 "detail": f"Low healthy text density ({healthy_chars} chars) with {len(pg.images)} embedded image(s).",
             })
 
@@ -3497,8 +4490,27 @@ def run_parsing_pipeline_on_layouts(
                     "block_id": blk.block_id,
                     "bbox": [round(v, 2) for v in blk.bbox],
                     "extraction_method": blk.extraction_method,
-                    "confidence": round(blk.confidence, 4),
+                    "confidence": None,
+                    "attempted_methods": [blk.extraction_method],
+                    "resolved": False,
                     "detail": blk.health_detail or "Encoding corruption detected.",
+                })
+            elif (
+                blk.health_status == "warning"
+                and blk.verification_state == "SUSPECT"
+                and any(k in (blk.health_detail or "") for k in ("cid_tokens:", "pua_chars:", "replacement_chars:", "control_chars:"))
+            ):
+                unreliable_regions.append({
+                    "code": "partial_symbol_encoding_suspect",
+                    "page": blk.page,
+                    "physical_page_id": blk.physical_page_id,
+                    "block_id": blk.block_id,
+                    "bbox": [round(v, 2) for v in blk.bbox],
+                    "extraction_method": blk.extraction_method,
+                    "confidence": None,
+                    "attempted_methods": [blk.extraction_method],
+                    "resolved": False,
+                    "detail": blk.health_detail or "Minor isolated glyph encoding defect.",
                 })
             elif blk.role == "display_formula":
                 unreliable_regions.append({
@@ -3508,11 +4520,12 @@ def run_parsing_pipeline_on_layouts(
                     "block_id": blk.block_id,
                     "bbox": [round(v, 2) for v in blk.bbox],
                     "extraction_method": blk.extraction_method,
-                    "confidence": round(min(blk.confidence, 0.75), 4),
+                    "confidence": None,
+                    "attempted_methods": [blk.extraction_method],
+                    "resolved": False,
                     "detail": "2D display formula layout preserved with uncertainty notice.",
                 })
 
-        # Detect image-based tables: table caption adjacent to image with zero table text
         for blk in pg.blocks:
             if blk.role == "caption" and _TABLE_LABEL_RE.search(blk.text):
                 for img in pg.images:
@@ -3530,26 +4543,42 @@ def run_parsing_pipeline_on_layouts(
                                 "block_id": img.image_id,
                                 "bbox": [round(v, 2) for v in img.bbox],
                                 "extraction_method": "embedded_raster",
-                                "confidence": 0.0,
+                                "confidence": None,
+                                "attempted_methods": ["embedded_raster"],
+                                "resolved": False,
                                 "detail": f"Raster image adjacent to table caption '{blk.text[:60]}' lacks vector cells.",
                             })
 
     # 4. Bounded selective OCR shadow pass
     ocr_results: tuple[OcrPage, ...] = ()
     if ocr_targets and pdf_path is not None and ocr_engine is not None and ocr_engine.is_available():
-        ocr_results = run_selective_ocr_shadow(pdf_path, ocr_targets, engine=ocr_engine)
+        ocr_results = run_selective_ocr_shadow(pdf_path, ocr_targets, engine=ocr_engine, budget=active_budget)
         recovered_keys: set[tuple[int, BBox | None]] = set()
         for ores in ocr_results:
-            if ores.ok and ores.text.strip():
+            if ores.failure_reason == "SKIPPED_BUDGET":
+                degradations.append({
+                    "code": "SKIPPED_BUDGET",
+                    "scope": ores.physical_page_id or f"pdf-page-{ores.page:06d}",
+                    "detail": "OCR skipped to preserve deadline finalization reserve.",
+                })
+            elif not ores.ok:
+                degradations.append({
+                    "code": "ocr_timeout" if ores.failure_reason == "ocr_timeout" else "ocr_failed",
+                    "scope": ores.physical_page_id or f"pdf-page-{ores.page:06d}",
+                    "detail": ores.failure_reason or "ocr_failed",
+                })
+            elif ores.text.strip():
                 recovered_keys.add((ores.page, ores.region_bbox))
                 unreliable_regions.append({
                     "code": "ocr_shadow_unverified",
                     "page": ores.page,
-                    "physical_page_id": ores.physical_page_id or f"page:{ores.page}",
+                    "physical_page_id": ores.physical_page_id or f"pdf-page-{ores.page:06d}",
                     "block_id": f"p{ores.page}_ocr",
                     "bbox": [round(v, 2) for v in (ores.region_bbox or (0.0, 0.0, 1.0, 1.0))],
                     "extraction_method": f"ocr_{'region' if ores.region_bbox else 'page'}",
                     "confidence": round(ores.confidence, 4),
+                    "attempted_methods": [ores.engine_name],
+                    "resolved": False,
                     "detail": f"Shadow OCR recovered {len(ores.text)} chars via {ores.engine_name} (promoted_to_verified=False).",
                 })
         if recovered_keys:
@@ -3569,7 +4598,7 @@ def run_parsing_pipeline_on_layouts(
         ocr_pages_attempted=len(ocr_results),
     )
 
-    # 6. Cross-page table stitching
+    # 6. Cross-page & same-page cross-column table stitching
     raw_page_tables = {pg.page: pg.tables for pg in ordered_pages}
     stitch_result = ScientificTableStitcher().stitch(raw_page_tables, section_index)
 
@@ -3581,25 +4610,44 @@ def run_parsing_pipeline_on_layouts(
             "block_id": f"p{dec.prev_page}_t{dec.prev_table_index}_p{dec.next_page}_t{dec.next_table_index}",
             "bbox": [round(v, 2) for v in dec.next_bbox],
             "extraction_method": "table_stitcher",
-            "confidence": 0.5,
-            "detail": f"Cross-page table pair scored {dec.total_score}/8; kept separate.",
+            "confidence": None,
+            "attempted_methods": ["table_stitcher"],
+            "resolved": False,
+            "detail": f"Table pair scored {dec.total_score}/8; kept separate.",
         })
 
-    # 7. Assemble clean structured Markdown & sources
+    # 7. Assemble clean structured Markdown (with HTML-comment round-trip anchors), blocks, noise_blocks, tables, pages
     sources: list[dict[str, Any]] = []
     all_blocks_out: list[dict[str, Any]] = []
+    noise_blocks_out: list[dict[str, Any]] = []
     footnotes_out: list[dict[str, Any]] = []
     captions_out: list[dict[str, Any]] = []
     formulas_out: list[dict[str, Any]] = []
+    pages_meta_out: list[dict[str, Any]] = []
     md_parts: list[str] = []
 
     stitched_by_root = {(st.source_pages[0], st.snapshot.table_index): st for st in stitch_result.stitched_tables}
-    ocr_by_page = {}
+    ocr_by_page: dict[int, list[OcrPage]] = {}
     for ores in ocr_results:
         if ores.ok and ores.text.strip():
             ocr_by_page.setdefault(ores.page, []).append(ores)
 
     for pg in ordered_pages:
+        content_cls, obj_tags, cov_status = _classify_page_content_axis(pg, ocr_by_page)
+        pages_meta_out.append({
+            "page": pg.page,
+            "page_index": pg.page - 1,
+            "physical_page_id": pg.physical_page_id,
+            "pdf_object_id": pg.pdf_object_id or pg.physical_page_id,
+            "printed_page_label": pg.printed_page_label,
+            "page_rect": [0.0, 0.0, round(pg.width, 2), round(pg.height, 2)],
+            "rotation": pg.rotation,
+            "content_class": content_cls,
+            "object_tags": list(obj_tags),
+            "coverage_status": cov_status,
+        })
+        _append_checkpoint(work_dir, {"page": pg.page, "physical_page_id": pg.physical_page_id, "coverage_status": cov_status, "content_class": content_cls})
+
         page_alerts = [
             ur for ur in unreliable_regions
             if ur["page"] == pg.page and ur["code"] in ("unreadable_scanned_no_ocr", "image_table_unparsed")
@@ -3608,15 +4656,20 @@ def run_parsing_pipeline_on_layouts(
         tbl_by_idx = {t.table_index: t for t in page_tbls}
 
         render_stream_inputs: list[TextBlock] = []
+        page_emit_order = 0
         for blk in pg.blocks:
             if blk.role in ("running_header", "running_footer", "line_number", "margin_stamp"):
+                noise_blocks_out.append(blk.to_dict())
                 continue
             if blk.role == "table":
                 if blk.health_status == "corrupted":
                     bdict = blk.to_dict()
+                    bdict["reading_order"] = page_emit_order
+                    page_emit_order += 1
                     all_blocks_out.append(bdict)
+                    anchor = _md_anchor_block(blk.block_id, blk.page, blk.physical_page_id, bdict["bbox"], status="font_encoding_corrupted")
                     md_parts.append(
-                        f"> [!WARNING] Unreliable region `{blk.block_id}` on p.{blk.page} "
+                        f"{anchor}\n> [!WARNING] Unreliable region `{blk.block_id}` on p.{blk.page} "
                         f"(`font_encoding_corrupted`, bbox={tuple(bdict['bbox'])}): {blk.health_detail}."
                     )
                 continue
@@ -3641,30 +4694,36 @@ def run_parsing_pipeline_on_layouts(
                 tbl = tbl_by_idx[tidx]
                 st = stitched_by_root.get((pg.page, tbl.table_index))
                 if st is not None:
-                    cap_txt = "" if (md_parts and (st.inherited_basis.caption or tbl.caption) in md_parts[-1]) else (st.inherited_basis.caption or tbl.caption)
-                    md_parts.append(
-                        _table_to_markdown(
-                            st.header_rows,
-                            st.snapshot.cells[len(st.header_rows):],
-                            caption=cap_txt,
-                            provenance_tag=f"[pages {st.source_pages[0]}..{st.source_pages[-1]} | {st.table_id}]",
-                        )
-                    )
+                    t_id = st.table_id
+                    src_pgs = st.source_pages
+                    hdrs = st.header_rows
+                    data_rows = st.snapshot.cells[len(st.header_rows):]
+                    spans = st.snapshot.spans
+                    cap_raw = st.inherited_basis.caption or tbl.caption
+                    prov_tag = f"[pages {st.source_pages[0]}..{st.source_pages[-1]} | {t_id}]"
                 else:
+                    t_id = f"p{tbl.page}_t{tbl.table_index}"
+                    src_pgs = (tbl.page,)
                     eff = _effective_column_indices(tbl)
                     hdrs, data_rows, _ = _extract_header_and_data_rows(tbl, eff)
-                    cap_txt = "" if (md_parts and tbl.caption and tbl.caption in md_parts[-1]) else tbl.caption
-                    md_parts.append(
-                        _table_to_markdown(
-                            hdrs,
-                            data_rows,
-                            caption=cap_txt,
-                            provenance_tag=f"[p.{tbl.page} | t{tbl.table_index}]",
-                        )
-                    )
+                    spans = tbl.spans
+                    cap_raw = tbl.caption
+                    prov_tag = f"[p.{tbl.page} | t{tbl.table_index}]"
+
+                cap_txt = "" if (md_parts and cap_raw and cap_raw in md_parts[-1]) else cap_raw
+                t_anchor = _md_anchor_table(t_id, src_pgs)
+                is_complex = bool(spans) or len(hdrs) > 1
+                if is_complex:
+                    html_tbl = _table_to_html(hdrs, data_rows, spans=spans)
+                    cap_hdr = f"**{cap_txt}** {prov_tag}\n\n" if cap_txt else f"{prov_tag}\n\n"
+                    md_parts.append(f"{t_anchor}\n{cap_hdr}{html_tbl}")
+                else:
+                    md_parts.append(f"{t_anchor}\n{_table_to_markdown(hdrs, data_rows, caption=cap_txt, provenance_tag=prov_tag)}")
                 continue
 
             bdict = item.to_dict()
+            bdict["reading_order"] = page_emit_order
+            page_emit_order += 1
             all_blocks_out.append(bdict)
             sources.append({
                 "page": item.page,
@@ -3683,30 +4742,39 @@ def run_parsing_pipeline_on_layouts(
                 formulas_out.append(bdict)
 
             if item.health_status == "corrupted":
+                anchor = _md_anchor_block(item.block_id, item.page, item.physical_page_id, bdict["bbox"], status="font_encoding_corrupted")
                 md_parts.append(
-                    f"> [!WARNING] Unreliable region `{item.block_id}` on p.{item.page} "
+                    f"{anchor}\n> [!WARNING] Unreliable region `{item.block_id}` on p.{item.page} "
                     f"(`font_encoding_corrupted`, bbox={tuple(bdict['bbox'])}): {item.health_detail}."
                 )
             elif item.role in ("title", "heading"):
+                anchor = _md_anchor_block(item.block_id, item.page, item.physical_page_id, bdict["bbox"], method=item.extraction_method)
                 lvl = 1 if item.role == "title" else min(4, max(1, len(item.section_path)))
                 clean_heading = re.sub(r"\s+", " ", item.text).strip()
-                md_parts.append(f"{'#' * lvl} {clean_heading}")
+                md_parts.append(f"{anchor}\n{'#' * lvl} {clean_heading}")
             elif item.role == "footnote":
-                md_parts.append(f"> [Footnote | p.{item.page} | {item.block_id}] {item.text.strip()}")
+                anchor = _md_anchor_block(item.block_id, item.page, item.physical_page_id, bdict["bbox"], method=item.extraction_method)
+                md_parts.append(f"{anchor}\n> [Footnote | p.{item.page} | {item.block_id}] {item.text.strip()}")
             elif item.role == "display_formula":
-                md_parts.append(f"$$\n{item.text.strip()}\n$$\n<!-- p.{item.page} | {item.block_id} | complex_formula_layout_uncertain -->")
+                anchor = _md_anchor_block(item.block_id, item.page, item.physical_page_id, bdict["bbox"], status="complex_formula_layout_uncertain")
+                md_parts.append(f"{anchor}\n$$\n{item.text.strip()}\n$$")
             else:
-                md_parts.append(item.text.strip())
+                anchor = _md_anchor_block(item.block_id, item.page, item.physical_page_id, bdict["bbox"], method=item.extraction_method)
+                md_parts.append(f"{anchor}\n{item.text.strip()}")
 
         for alert in page_alerts:
+            anchor = _md_anchor_block(alert["block_id"], alert["page"], alert["physical_page_id"], alert["bbox"], status=alert["code"])
             md_parts.append(
-                f"> [!WARNING] Unreliable region `{alert['block_id']}` on p.{alert['page']} "
+                f"{anchor}\n> [!WARNING] Unreliable region `{alert['block_id']}` on p.{alert['page']} "
                 f"(`{alert['code']}`, bbox={tuple(alert['bbox'])}): {alert['detail']}"
             )
         for ores in ocr_by_page.get(pg.page, []):
             clean_ocr = re.sub(r"\s+", " ", ores.text).strip()
+            ob_id = f"p{ores.page}_ocr"
+            ob_box = ores.region_bbox or (0.0, 0.0, pg.width, pg.height)
+            anchor = _md_anchor_block(ob_id, ores.page, ores.physical_page_id or pg.physical_page_id, ob_box, status="ocr_shadow_unverified")
             md_parts.append(
-                f"> [!NOTE] OCR Shadow (unverified, engine={ores.engine_name}, conf={ores.confidence:.2f}, p.{ores.page}):\n"
+                f"{anchor}\n> [!NOTE] OCR Shadow (unverified, engine={ores.engine_name}, conf={ores.confidence:.2f}, p.{ores.page}):\n"
                 f"> {clean_ocr}"
             )
 
@@ -3719,6 +4787,15 @@ def run_parsing_pipeline_on_layouts(
             else:
                 eff = _effective_column_indices(tbl)
                 hdrs, data_rows, _ = _extract_header_and_data_rows(tbl, eff)
+                all_tbl_cells = list(hdrs) + list(data_rows)
+                all_tbl_boxes = [
+                    tuple(tbl.cell_boxes[r][c] if r < len(tbl.cell_boxes) and c < len(tbl.cell_boxes[r]) else None for c in eff)
+                    for r in range(len(tbl.cells))
+                ]
+                cells_matrix, span_unresolved = build_table_cell_matrix(
+                    all_tbl_cells, all_tbl_boxes, len(hdrs), tbl.page, tbl.physical_page_id,
+                    spans=tbl.spans, table_bbox=tbl.bbox,
+                )
                 tables_out.append({
                     "table_id": f"p{tbl.page}_t{tbl.table_index}",
                     "source_pages": [tbl.page],
@@ -3731,7 +4808,10 @@ def run_parsing_pipeline_on_layouts(
                     "caption": tbl.caption,
                     "header_rows": [list(r) for r in hdrs],
                     "rows": [list(r) for r in data_rows],
+                    "cells": cells_matrix,
                     "spans": [s.to_dict() for s in tbl.spans],
+                    "span_unresolved": span_unresolved,
+                    "html": _table_to_html(hdrs, data_rows, spans=tbl.spans),
                     "extraction_method": tbl.extraction_method,
                 })
 
@@ -3739,17 +4819,19 @@ def run_parsing_pipeline_on_layouts(
         unreliable_regions.append({
             "code": "owner_restricted_opened",
             "page": 1,
-            "physical_page_id": ordered_pages[0].physical_page_id if ordered_pages else "page:1",
+            "physical_page_id": ordered_pages[0].physical_page_id if ordered_pages else "pdf-page-000001",
             "block_id": "document",
             "bbox": [0.0, 0.0, 1.0, 1.0],
             "extraction_method": "permission_probe",
-            "confidence": 1.0,
+            "confidence": None,
+            "attempted_methods": ["permission_probe"],
+            "resolved": True,
             "detail": readability_detail or "Owner-restricted PDF authenticated with empty password.",
         })
 
     if not ordered_pages or all(not pg.blocks and not pg.raw_text.strip() for pg in ordered_pages):
         doc_status = "no_verified_findings" if not ocr_results else "partial_with_ocr_shadow"
-    elif unreliable_regions:
+    elif degradations or unreliable_regions:
         doc_status = "partial_with_honest_annotations"
     else:
         doc_status = "ok"
@@ -3762,30 +4844,97 @@ def run_parsing_pipeline_on_layouts(
             "physical_page_id": ur["physical_page_id"],
             "block_id": ur["block_id"],
             "bbox": ur["bbox"],
+            "attempted_methods": ur.get("attempted_methods", [ur.get("extraction_method", "unknown")]),
+            "resolved": ur.get("resolved", False),
             "reason": ur["detail"],
         }
         for ur in unreliable_regions
     ]
 
+    relations_out = list(build_document_relations(ordered_pages))
+    pages_completed = sum(1 for pm in pages_meta_out if pm["coverage_status"] == "completed")
+    pages_partial = sum(1 for pm in pages_meta_out if pm["coverage_status"] == "partial")
+    pages_failed = sum(1 for pm in pages_meta_out if pm["coverage_status"] == "failed")
+
+    doc_sources = []
+    if pdf_path is not None:
+        doc_sources.append({
+            "source_id": "src-001",
+            "path": str(pdf_path),
+            "sha256": preflight.sha256 if preflight else (_file_sha256(pdf_path) if pdf_path.is_file() else ""),
+            "page_count": len(ordered_pages),
+        })
+
     result: dict[str, Any] = {
         "case_id": case_id,
         "status": doc_status,
+        "document_sources": doc_sources,
         "sources": sources,
+        "artifacts": {
+            "result": str(out_path) if out_path else None,
+            "markdown": str(md_out) if md_out else None,
+            "structure": str(structure_out) if structure_out else None,
+        },
+        "coverage": {
+            "pages_total": len(ordered_pages),
+            "pages_completed": pages_completed,
+            "pages_partial": pages_partial,
+            "pages_failed": pages_failed,
+        },
         "uncertainty": uncertainty_out,
         "unreliable_regions": unreliable_regions,
+        "degradations": degradations,
+        "modifications": modifications,
+        "preflight": preflight.to_dict() if preflight else None,
         "scan_coverage": dataclasses.asdict(section_index.coverage),
+        "pages": pages_meta_out,
         "sections": [e.to_dict() for e in section_index.entries],
         "blocks": all_blocks_out,
+        "noise_blocks": noise_blocks_out,
         "tables": tables_out,
         "stitched_tables": [st.to_dict() for st in stitch_result.stitched_tables],
         "stitch_decisions": [d.to_dict() for d in stitch_result.decisions],
         "footnotes": footnotes_out,
         "captions": captions_out,
         "formulas": formulas_out,
+        "relations": relations_out,
         "ocr_shadow": [r.to_dict() for r in ocr_results],
         "markdown": markdown_text,
     }
-    return apply_output_contract(result, output_contract)
+    result = apply_output_contract(result, output_contract)
+    contract_errs = _validate_contract_projection(result, output_contract)
+    result["contract_validation"] = {
+        "required_fields_present": len(contract_errs) == 0,
+        "errors": contract_errs,
+    }
+    result["execution"] = {
+        "model_requests": 0,
+        "elapsed_seconds": round(active_budget.elapsed(), 4),
+        "config_hash": hashlib.sha256(
+            json.dumps({
+                "prev_bottom": PREV_BOTTOM_Y_MIN,
+                "next_top": NEXT_TOP_Y_MAX,
+                "col_iou": COLUMN_X_IOU_MIN,
+                "max_ocr_pages": MAX_OCR_PAGES,
+            }, sort_keys=True).encode("utf-8")
+        ).hexdigest(),
+        "content_sha256": _compute_content_sha256(result),
+    }
+    return result
+
+
+def build_structure_payload(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract canonical §8.2 `structure.json` payload from pipeline result."""
+    return {
+        "coordinate_space": "PDF_TOP_LEFT_POINTS",
+        "pages": result.get("pages", []),
+        "blocks": result.get("blocks", []),
+        "noise_blocks": result.get("noise_blocks", []),
+        "tables": result.get("tables", []),
+        "sections": result.get("sections", []),
+        "relations": result.get("relations", []),
+        "ocr_shadow": result.get("ocr_shadow", []),
+    }
 
 
 def _extract_contract_fields(output_contract: Any) -> dict[str, Any]:
@@ -3806,6 +4955,14 @@ def _extract_contract_fields(output_contract: Any) -> dict[str, Any]:
                 fields.setdefault(req, "any")
         return fields
     return {}
+
+
+def _validate_contract_projection(result: Mapping[str, Any], output_contract: Any) -> list[str]:
+    errs: list[str] = []
+    for k in sorted(_extract_contract_fields(output_contract)):
+        if k not in result:
+            errs.append(f"missing_contract_field:{k}")
+    return errs
 
 
 def apply_output_contract(result: dict[str, Any], output_contract: Any) -> dict[str, Any]:
@@ -3857,52 +5014,88 @@ def apply_output_contract(result: dict[str, Any], output_contract: Any) -> dict[
 
 
 def parse_pdf_file(
-    pdf_path: Path,
+    pdf_path: Path | str,
     *,
     case_id: str = "",
     output_contract: Any = None,
     enable_ocr: bool = True,
+    password: str = "",
+    soft_timeout: float = DEFAULT_SOFT_DEADLINE_SECONDS,
+    hard_timeout: float = DEFAULT_HARD_DEADLINE_SECONDS,
+    work_dir: Path | None = None,
+    out_path: Path | None = None,
+    md_out: Path | None = None,
+    structure_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Parse a PDF file end-to-end with readability guard and honest error reporting."""
-    status, detail = classify_pdf_readability(pdf_path)
-    if status in ("unreadable_pdf", "encrypted_password_required"):
-        result = {
+    """Parse a PDF file end-to-end with two-axis preflight, deadline budget, and honest reporting."""
+    pdf_path = Path(pdf_path)
+    budget = DeadlineBudget(soft_seconds=soft_timeout, hard_seconds=hard_timeout)
+    pf = preflight_pdf(pdf_path, password=password)
+    if pf.auth_status in ("CORRUPT_PDF", "PASSWORD_REQUIRED", "PASSWORD_INVALID", "UNSUPPORTED_ENCRYPTION") or pf.extract_permission == "DENIED":
+        fail_status = pf.legacy_status
+        fail_code = "permission_denied" if pf.extract_permission == "DENIED" and pf.auth_status.startswith("UNLOCKED") else fail_status
+        anchor = _md_anchor_block("document", 1, "pdf-page-000001", [0.0, 0.0, 1.0, 1.0], status=fail_code)
+        result: dict[str, Any] = {
             "case_id": case_id,
-            "status": status,
+            "status": fail_status,
+            "document_sources": [{"source_id": "src-001", "path": str(pdf_path), "sha256": pf.sha256, "page_count": pf.page_count}],
             "sources": [],
+            "artifacts": {
+                "result": str(out_path) if out_path else None,
+                "markdown": str(md_out) if md_out else None,
+                "structure": str(structure_out) if structure_out else None,
+            },
+            "coverage": {"pages_total": pf.page_count, "pages_completed": 0, "pages_partial": 0, "pages_failed": pf.page_count or 1},
             "uncertainty": [{
-                "code": status,
+                "code": fail_code,
                 "page": 1,
-                "physical_page_id": "page:1",
+                "physical_page_id": "pdf-page-000001",
                 "block_id": "document",
                 "bbox": [0.0, 0.0, 1.0, 1.0],
-                "reason": detail or status,
+                "attempted_methods": ["preflight_pdf"],
+                "resolved": False,
+                "reason": pf.detail or fail_code,
             }],
             "unreliable_regions": [{
-                "code": status,
+                "code": fail_code,
                 "page": 1,
-                "physical_page_id": "page:1",
+                "physical_page_id": "pdf-page-000001",
                 "block_id": "document",
                 "bbox": [0.0, 0.0, 1.0, 1.0],
-                "extraction_method": "readability_probe",
-                "confidence": 0.0,
-                "detail": detail or status,
+                "extraction_method": "preflight_pdf",
+                "confidence": None,
+                "detail": pf.detail or fail_code,
             }],
-            "scan_coverage": {"total_pages": 0, "scanned_pages": 0, "failed_pages": [1], "corrupted_blocks": 0, "ocr_pages_attempted": 0},
+            "degradations": [{"code": pf.auth_status, "scope": "document", "detail": pf.detail or fail_code}],
+            "modifications": [],
+            "preflight": pf.to_dict(),
+            "scan_coverage": {"total_pages": pf.page_count, "scanned_pages": 0, "failed_pages": list(range(1, (pf.page_count or 1) + 1)), "corrupted_blocks": 0, "ocr_pages_attempted": 0},
+            "pages": [],
             "sections": [],
             "blocks": [],
+            "noise_blocks": [],
             "tables": [],
             "stitched_tables": [],
             "stitch_decisions": [],
             "footnotes": [],
             "captions": [],
             "formulas": [],
+            "relations": [],
             "ocr_shadow": [],
-            "markdown": f"> [!CAUTION] Document cannot be parsed (`{status}`): {detail or status}.",
+            "markdown": f"{anchor}\n> [!CAUTION] Document cannot be parsed (`{fail_code}`): {pf.detail or fail_code}.",
         }
-        return apply_output_contract(result, output_contract)
+        result = apply_output_contract(result, output_contract)
+        c_errs = _validate_contract_projection(result, output_contract)
+        result["contract_validation"] = {"required_fields_present": len(c_errs) == 0, "errors": c_errs}
+        result["execution"] = {
+            "model_requests": 0,
+            "elapsed_seconds": round(budget.elapsed(), 4),
+            "config_hash": "",
+            "content_sha256": _compute_content_sha256(result),
+        }
+        return result
 
-    pages, bookmarks = extract_pdf_pages(pdf_path)
+    pages, bookmarks = extract_pdf_pages(pdf_path, password=password)
     ocr_engine: OcrEngine | None = None
     if enable_ocr:
         ocr_engine, _ = detect_offline_ocr_engine()
@@ -3912,8 +5105,14 @@ def parse_pdf_file(
         bookmarks=bookmarks,
         pdf_path=pdf_path,
         ocr_engine=ocr_engine,
-        readability_status=status,
-        readability_detail=detail,
+        readability_status=pf.legacy_status,
+        readability_detail=pf.detail,
+        preflight=pf,
+        budget=budget,
+        work_dir=work_dir,
+        out_path=out_path,
+        md_out=md_out,
+        structure_out=structure_out,
         case_id=case_id,
         output_contract=output_contract,
     )
@@ -3937,11 +5136,16 @@ def _resolve_pdf_from_case(case_data: Mapping[str, Any], case_path: Path) -> Pat
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Deterministic Scientific PDF Parser")
+    parser = argparse.ArgumentParser(description="Deterministic Scientific PDF Parser (v2)")
     parser.add_argument("--pdf", type=Path, help="Input PDF file path")
     parser.add_argument("--case", type=Path, help="Input Harbor case.json path")
     parser.add_argument("--out", type=Path, help="Output result JSON path")
     parser.add_argument("--md-out", type=Path, help="Optional Markdown output path")
+    parser.add_argument("--structure-out", type=Path, help="Optional structure.json output path")
+    parser.add_argument("--work-dir", type=Path, help="Optional scratch directory for checkpoint.jsonl")
+    parser.add_argument("--password", default="", help="Optional PDF open password")
+    parser.add_argument("--soft-timeout", type=float, default=DEFAULT_SOFT_DEADLINE_SECONDS, help="Soft budget in seconds")
+    parser.add_argument("--hard-timeout", type=float, default=DEFAULT_HARD_DEADLINE_SECONDS, help="Hard budget in seconds")
     parser.add_argument("--no-ocr", action="store_true", help="Disable selective offline OCR")
     parser.add_argument("--probe", action="store_true", help="Print environment capability probe JSON and exit")
     args = parser.parse_args(argv)
@@ -3971,12 +5175,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         case_id=case_id,
         output_contract=output_contract,
         enable_ocr=not args.no_ocr,
+        password=args.password,
+        soft_timeout=args.soft_timeout,
+        hard_timeout=args.hard_timeout,
+        work_dir=args.work_dir,
+        out_path=args.out,
+        md_out=args.md_out,
+        structure_out=args.structure_out,
     )
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(args.out, json.dumps(result, ensure_ascii=False, indent=2))
     if args.md_out is not None:
-        args.md_out.parent.mkdir(parents=True, exist_ok=True)
-        args.md_out.write_text(str(result.get("markdown", "")), encoding="utf-8")
+        _atomic_write_text(args.md_out, str(result.get("markdown", "")))
+    if args.structure_out is not None:
+        _atomic_write_text(args.structure_out, json.dumps(build_structure_payload(result), ensure_ascii=False, indent=2))
     return 0
 
 

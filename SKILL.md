@@ -1,74 +1,76 @@
 ---
 name: scientific-pdf-parsing
-description: Deterministic, layout-aware scientific PDF parsing pipeline for multi-column papers, three-line booktabs and cross-page tables, font-clustered section hierarchies, formula/symbol health verification, budgeted selective OCR, and block-level provenance anchoring aligned to Harbor output_contract.
+description: Deterministic, zero-hallucination v2 scientific PDF parsing pipeline for multi-column papers, booktabs & cross-page/cross-column tables, Zero-NFKC scientific symbols, dual-axis permission preflight, localized glyph quarantine, HTML-comment provenance anchors, and Harbor output_contract verification.
 ---
 
-# Scientific PDF Parsing Skill
+# Scientific PDF Parsing Skill (v2)
 
-Use this skill whenever the task requires extracting faithful, structured text, tables, sections, formulas, captions, footnotes, or references from an unseen scientific PDF (including multi-column layouts, cross-page tables, mixed languages, corrupted font encodings, or scanned/image regions) under strict runtime and truthfulness constraints.
+Use this skill whenever the task requires extracting faithful structured text, reading order, sections, tables, captions, footnotes, formulas, or references from an unseen scientific PDF under strict Harbor budgets (`64` requests / `900s` wall-clock / `16,384` tokens per response) and strict provenance honesty.
 
-## Core Objectives (四维目标)
+## Core Design Principles
 
-1. **提得全 (Complete Extraction)**: Extract body prose, captions, footnotes, formulas, tables, and references while removing cross-page running headers/footers, bare margin page numbers, vertical margin stamps, and manuscript line numbers—without deleting bottom footnotes or figure/table captions.
-2. **排得对 (Accurate Reading Order)**: Reconstruct multi-column + wide-banner reading order via Recursive XY-Cut with wide-span partitioning so left/right columns and wide figures never interleave.
-3. **拆得清 (Clean Structure Reconstruction)**: Build hierarchical section trees via document-wide font clustering + multi-style numbering grammar; reconstruct both ruled lattice tables and unruled three-line (`booktabs`) tables; stitch cross-page continuation tables through 8 deterministic features, hard cutoffs, and 5 mandatory post-checks (`row_and_value_conservation`, `provable_duplicate_header_removal_only`, `ordered_semantic_key_col_map`, `physical_page_and_bbox_provenance`, `evidenced_caption_and_unit_inheritance`); recover subscripts/superscripts from span baseline/size shifts.
-4. **核得回 (Verifiable Provenance & Honesty)**: Attach 1-based physical `page`, `physical_page_id`, `bbox`, `section_path`, `extraction_method`, and `confidence` to every block/row; isolate encoding corruption (`PUA`, `(cid:...)`, `\ufffd`, C0 controls) and low-density scanned/image-table regions with explicit status codes (`references/parsing_contract.md`), never fabricating missing content.
+1. **Zero-LLM Default Extraction (`model_requests <= 4`)**: Perform extraction, reading-order reconstruction, noise filtering, table parsing, stitching, and verification deterministically in Python (`0` LLM requests by default; strict hard gate `<= 4` structured-ID arbitration calls only if `unreliable_regions` or `reading_order_uncertain` truly require disambiguation). Never feed full PDFs to the LLM for manual page transcription.
+2. **Dual-Axis Permission & Encryption Compliance**: Separate authentication (`auth_status`) from `extract_permission` (`ALLOWED` / `DENIED` / `UNKNOWN`). When `extract_permission == "DENIED"` or password authentication fails, stop cleanly (`permission_denied` / `encrypted_password_required`)—never bypass permissions with render + OCR.
+3. **Accurate Multi-Column Reading Order (Wide-Barrier XY-Cut)**: Partition mixed wide (`>= 55%` group width: titles, `figure*`) + multi-column regions strictly at wide-block horizontal barriers before splitting columns cleanly by vertical gutters, preventing cross-column interleaving across aligned gaps while protecting bottom footnotes and captions ahead of running-noise filters (`noise_blocks`).
+4. **Zero-NFKC Scientific Symbol Fidelity & Localized Quarantine**: Preserve original Unicode characters (`α`, `μ`, `±`, `−`, `²`, `H₂O`, `10⁻⁶`) without `NFKC` normalization. Isolate `(cid:n)`, `\ufffd`, PUA (`\ue000-\uf8ff`), and C0 corruption strictly per affected block (`QUARANTINED` with `raw_text=null, normalized_text=null`, escaped raw bytes saved in `quarantine`), while safeguarding short clean headers (`INCONCLUSIVE_SHORT_BLOCK`) and benign missing `/ToUnicode` blocks (`SUSPECT`). Native PDF blocks keep `confidence = null` (`NATIVE_UNVERIFIED`).
+5. **Reversible Tables & Cross-Page / Cross-Column Stitching**: Extract both ruled lattice and horizontal-rule (`booktabs`) tables into rectangular `cells` matrices (`header_path`, `sources`, `span_unresolved`) plus round-trip-verified `html` (`±` / `[CI]` intact), and stitch continuations via 8 features, hard cutoffs, 5 post-checks, and `removed_duplicate_rows` audit logs.
+6. **Non-Invasive Anchors & Budget Guardrails**: Annotate emitted Markdown with `<!-- block:<block_id> page=<p> bbox=[x0,y0,x1,y1] method=<m> -->`, emit companion `structure.json`, flush atomic checkpoints (`checkpoint.jsonl`), and respect `600s` soft / `720s` hard timeouts (`SKIPPED_BUDGET`) inside Harbor's `900s` cap.
 
-## Deterministic Harbor Execution Workflow
+## Execution Workflow
 
-Do **not** feed raw PDF pages into the LLM for manual page-by-page transcription (Harbor budget: 64 requests / 900s / 16,384 tokens per response). Run deterministic Python extraction first and reserve model calls strictly for structured synthesis or flagged ambiguities.
+### Step 1 — Probe Environment & Read Input Contract
 
-### Step 1 — Inspect Input & Environment
-
-Read `/input/case.json` and `task.md`. Locate the skill directory (typically `/skills/weekly-skill`) and optionally probe available container tools (`fitz`, `pdfplumber`, `pypdf`, `pdftotext`, `tesseract`, `rapidocr_onnxruntime`):
+Inspect `/input/case.json` and `task.md`, and optionally probe container capabilities:
 
 ```bash
 python3 /skills/weekly-skill/scripts/parse_scientific_pdf.py --probe
 ```
 
-### Step 2 — Run Deterministic Parsing Pipeline
+### Step 2 — Run Deterministic v2 Parsing Pipeline
 
-Execute the parser directly against `/input/case.json` so `case_id` and every required key in `output_contract` are preserved dynamically:
+Run `parse_scientific_pdf.py` directly against `/input/case.json` so `case_id` and every field in `output_contract` are preserved dynamically:
 
 ```bash
 python3 /skills/weekly-skill/scripts/parse_scientific_pdf.py \
   --case /input/case.json \
   --out /app/output/result.json \
-  --md-out /app/work/parsed.md
+  --md-out /app/work/parsed.md \
+  --structure-out /app/work/structure.json \
+  --work-dir /app/work \
+  --soft-timeout 600 \
+  --hard-timeout 720
 ```
 
-(For standalone files outside Harbor, pass `--pdf path/to/paper.pdf --out result.json --md-out parsed.md`.)
+*(For standalone execution outside Harbor, substitute `--pdf path/to/paper.pdf [--password ...] --out result.json --md-out parsed.md --structure-out structure.json --work-dir work`.)*
 
-What this single deterministic pass handles automatically:
-- **Readability & Permissions**: Separates broken/missing files (`unreadable_pdf`), user-password locks (`encrypted_password_required`), and empty-password owner-restricted PDFs (`owner_restricted_opened`).
-- **Noise Filtering vs. Protection**: Eliminates repeating top/bottom running headers/footers, bare page numbers, vertical margin stamps, and margin line-number columns while protecting unique bottom-band footnotes and figure/table captions.
-- **XY-Cut Reading Order**: Handles single-column, multi-column, and mixed wide-title/wide-figure/multi-column layouts.
-- **Booktabs + Lattice Tables & Cross-Page Stitching**: Extracts both ruled and three-line horizontal-rule tables (via data-row X-projection that preserves spanning group headers), then stitches adjacent-page continuations under strict conservation & duplicate-header checks.
-- **Text-Layer Health & Selective OCR**: Scores every block for `(cid:...)`, Private Use Area (`U+E000–U+F8FF`), `\ufffd`, and control-char corruption; queues only candidate scanned pages, corrupted blocks, or image-table regions to single-worker budgeted OCR (`MAX_OCR_PAGES = 8`, `MAX_OCR_REGIONS = 12`, `promoted_to_verified = False`).
+### Step 3 — Handle Flagged Uncertainty Only (Zero Fabrication)
 
-### Step 3 — Targeted Review of Flagged Regions Only
+Check `preflight`, `status`, `unreliable_regions`, `execution.reading_order_uncertain`, and `ocr_shadow` in `/app/output/result.json`:
+- If `status == "ok"` and domain questions remain, synthesize requested `output_contract` summaries strictly from verified blocks, `sections`, `tables`, and `stitched_tables`.
+- If blocks are `QUARANTINED`, `unreadable_scanned_no_ocr`, `image_table_unparsed`, `complex_formula_layout_uncertain`, or `SKIPPED_BUDGET`:
+  - Inspect `ocr_shadow` (which always retains `promoted_to_verified = false` and verified back-mapped `pdf_bbox`), or inspect **only the flagged `bbox` crop** within the `<= 4` request limit;
+  - Preserve honest status annotations and anchors for anything still unresolved—never guess missing digits, glyphs, or tables.
 
-Inspect `status`, `unreliable_regions`, `stitch_decisions`, and `markdown` in `/app/output/result.json`:
-- If `status == "ok"`, populate any narrative/domain summary fields requested by `task.md` / `output_contract` directly from verified blocks and stitched tables.
-- If `unreliable_regions` contains `font_encoding_corrupted`, `unreadable_scanned_no_ocr`, `image_table_unparsed`, `complex_formula_layout_uncertain`, or `table_stitch_low_confidence`:
-  - Check `ocr_shadow` if selective OCR ran, or render **only the flagged `bbox` region** with container rendering tools if budget permits;
-  - If an area remains unreadable or ambiguous, **keep the honest status code, page, and `bbox` in `uncertainty` and `markdown`**—never guess numbers or fill missing words.
+### Step 4 — Mandatory 12-Gate Output Verification
 
-### Step 4 — Mandatory Output Verification Gate
-
-Before concluding, always verify `/app/output/result.json` against `case.json`:
+Before completing the task, run the contract & structural gate checker across all emitted artifacts:
 
 ```bash
 python3 /skills/weekly-skill/scripts/verify_parse.py \
   --result /app/output/result.json \
-  --case /input/case.json
+  --case /input/case.json \
+  --structure /app/work/structure.json \
+  --md /app/work/parsed.md
 ```
 
-Confirm `"ok": true` for `result_verification` (checks `case_id`, all `output_contract` fields, block/source `bbox` geometry, zero silent encoding corruption in healthy blocks, stitched table 5-post-check conservation, and `promoted_to_verified == false` on OCR shadow items).
+Confirm `"ok": true` (verifies `case_id` & `output_contract`, bounded finite `bbox`, strict `reading_order` permutation, zero unquarantined glyph corruption, `raw_text is null` on quarantined blocks, native `confidence is null`, OCR shadow isolation, table cell spans & HTML round-trip, stitched duplicate-row audit, 100% Markdown `<!-- block:... -->` round-trip coverage, and `model_requests <= 4`).
 
-## Reference Files
+## Reference & Tooling Index
 
-- Anchor schema, honest status enum, noise/protection rules, and stitching gates: [references/parsing_contract.md](references/parsing_contract.md)
-- Minimal illustrative output structure (non-test schematic reference): [references/illustrative_example.json](references/illustrative_example.json)
-- Main deterministic parser: [scripts/parse_scientific_pdf.py](scripts/parse_scientific_pdf.py)
-- Contract & preflight verifier: [scripts/verify_parse.py](scripts/verify_parse.py)
+- Parsing & verification specification: [references/parsing_contract.md](references/parsing_contract.md)
+- Literature & heuristic design rationale: [references/research_summary.md](references/research_summary.md)
+- Open-access & fault-injection test manifest: [references/test_manifest.json](references/test_manifest.json)
+- Illustrative v2 schema example (non-test): [references/illustrative_example.json](references/illustrative_example.json)
+- Main deterministic v2 parser: [scripts/parse_scientific_pdf.py](scripts/parse_scientific_pdf.py)
+- Contract, gate & preflight verifier: [scripts/verify_parse.py](scripts/verify_parse.py)
+- Offline fault-injection & ablation suite: [scripts/evaluate_parsing.py](scripts/evaluate_parsing.py)
