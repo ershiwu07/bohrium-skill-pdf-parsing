@@ -1,0 +1,85 @@
+{
+  "_comment": "ILLUSTRATIVE SCHEMA EXAMPLE ONLY — NOT an official benchmark case or fabricated test result.",
+  "case_id": "illustrative-example-000",
+  "status": "partial_with_honest_annotations",
+  "sources": [
+    {
+      "page": 1,
+      "physical_page_id": "pdfobj:12",
+      "block_id": "p1_b01",
+      "section_path": ["1. Introduction"],
+      "bbox": [72.0, 96.0, 290.0, 184.0],
+      "extraction_method": "pdfplumber_layout",
+      "confidence": 0.98
+    },
+    {
+      "page": 2,
+      "physical_page_id": "pdfobj:18",
+      "block_id": "p2_t01",
+      "section_path": ["2. Results"],
+      "bbox": [68.0, 82.0, 524.0, 310.0],
+      "extraction_method": "booktabs_vector",
+      "confidence": 0.96
+    }
+  ],
+  "uncertainty": [
+    {
+      "code": "font_encoding_corrupted",
+      "page": 2,
+      "physical_page_id": "pdfobj:18",
+      "block_id": "p2_b07",
+      "bbox": [310.0, 520.0, 524.0, 562.0],
+      "reason": "Detected PUA/CID glyphs (corrupted_ratio=0.38); isolated from healthy blocks and queued for selective OCR."
+    }
+  ],
+  "unreliable_regions": [
+    {
+      "code": "font_encoding_corrupted",
+      "page": 2,
+      "physical_page_id": "pdfobj:18",
+      "block_id": "p2_b07",
+      "bbox": [310.0, 520.0, 524.0, 562.0],
+      "extraction_method": "pdfplumber_layout",
+      "confidence": 0.25,
+      "detail": "ToUnicode/CID mapping incomplete on local span."
+    }
+  ],
+  "scan_coverage": {
+    "total_pages": 2,
+    "scanned_pages": 2,
+    "failed_pages": [],
+    "corrupted_blocks": 1,
+    "ocr_pages_attempted": 0
+  },
+  "sections": [
+    {
+      "title": "1. Introduction",
+      "level": 1,
+      "start_page": 1,
+      "end_page": 1,
+      "source": "heading_font_cluster"
+    },
+    {
+      "title": "2. Results",
+      "level": 1,
+      "start_page": 2,
+      "end_page": 2,
+      "source": "heading_font_cluster"
+    }
+  ],
+  "stitched_tables": [
+    {
+      "table_id": "stitch_p1_to_p2_t0",
+      "source_pages": [1, 2],
+      "caption": "Table 1. Illustrative ablation summary across pages.",
+      "headers": ["Model", "Metric A (%)", "Metric B (%)"],
+      "rows": [
+        ["Baseline", "81.2", "79.4"],
+        ["Proposed", "88.5", "87.1"]
+      ],
+      "duplicate_header_rows_removed": 1,
+      "post_checks_passed": true
+    }
+  ],
+  "markdown": "# 1. Introduction\n\n[p1_b01 | p.1 | bbox=(72.0,96.0,290.0,184.0)] Illustrative body paragraph...\n\n# 2. Results\n\n> [!WARNING] Unreliable region `p2_b07` on p.2 (`font_encoding_corrupted`, bbox=(310.0,520.0,524.0,562.0)): preserved anchor without fabricating glyphs.\n"
+}

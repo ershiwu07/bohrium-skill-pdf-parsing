@@ -1,0 +1,3984 @@
+#!/usr/bin/env python3
+"""Deterministic scientific PDF parsing pipeline (Track 1).
+
+Core capabilities (pure Python stdlib, decoupled from specific PDF backends):
+1. Readability & permission classification (corrupted vs user-encrypted vs scanned vs hybrid).
+2. Recursive XY-Cut reading-order reconstruction with wide-span partitioning.
+3. Cross-page invariant header/footer & margin line-number filtering with footnote/caption protection.
+4. Booktabs (three-line) & ruled table reconstruction + 8-feature/5-postcheck cross-page stitching.
+5. Document-wide font clustering + multi-style section hierarchy tree.
+6. Zero-LLM text-layer health scoring (PUA / CID / U+FFFD / control char localized bad-block isolation).
+7. Budgeted selective OCR fallback (`promoted_to_verified = False`) and dynamic `output_contract` export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+from dataclasses import dataclass, field
+import hashlib
+import importlib.util
+import json
+import math
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+BBox = tuple[float, float, float, float]
+
+# ---------------------------------------------------------------------------
+# Standardized Status Taxonomy & Thresholds
+# ---------------------------------------------------------------------------
+
+STATUS_CODES = frozenset({
+    "unreadable_pdf",
+    "encrypted_password_required",
+    "owner_restricted_opened",
+    "unreadable_scanned_no_ocr",
+    "ocr_shadow_unverified",
+    "font_encoding_corrupted",
+    "image_table_unparsed",
+    "complex_formula_layout_uncertain",
+    "table_stitch_low_confidence",
+    "table_stitch_rejected",
+})
+
+PREV_BOTTOM_Y_MIN = 0.68
+NEXT_TOP_Y_MAX = 0.30
+COLUMN_X_IOU_MIN = 0.75
+COLUMN_X_CONTAINMENT_MIN = 0.85
+HEADER_JACCARD_MIN = 0.80
+COLUMN_SIGNATURE_MATCH_MIN = 0.85
+CONTINUATION_ROW_MATCH_MIN = 0.80
+HIGH_CONFIDENCE_SCORE = 8
+LOW_CONFIDENCE_MIN_SCORE = 6
+MIN_EFFECTIVE_COLUMN_WIDTH_PT = 3.0
+
+MAX_OCR_PAGES = 8
+MAX_OCR_REGIONS = 12
+DEFAULT_OCR_TIMEOUT_SECONDS = 10.0
+
+_SINGLE_WORKER_LOCK = threading.Lock()
+_ACTIVE_HUNG_THREAD: threading.Thread | None = None
+
+# ---------------------------------------------------------------------------
+# Universal Academic Patterns (Zero Journal / Case Hardcoding)
+# ---------------------------------------------------------------------------
+
+_CID_TOKEN_RE = re.compile(r"\(cid:\d+\)|/gid\d+")
+_CAPTION_RE = re.compile(
+    r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Table|Tab\.?|Scheme|Algorithm|Listing|Chart|Box|图|表|附表|附图)"
+    r"\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
+    re.IGNORECASE,
+)
+_TABLE_LABEL_RE = re.compile(
+    r"\b((?:Supplementary\s+)?(?:Table|Tab\.?)\s*[A-Za-z]?\d+(?:[.\-]\d+)*)\b|"
+    r"((?:附表|表)\s*[A-Za-z]?\d+(?:[.\-]\d+)*)",
+    re.IGNORECASE,
+)
+_CONTINUATION_MARKER_RE = re.compile(
+    r"\b(?:continued|cont['’]?d|cont\.)\b|[\(（]\s*(?:continued|cont\.?|续)\s*[\)）]|"
+    r"续表|续上表|续前表|接上页|承上页",
+    re.IGNORECASE,
+)
+_FOOTNOTE_START_RE = re.compile(
+    r"^(?:[\*†‡§¶]+(?:\s|$)|\[\d{1,3}\]\s+\S|\d{1,2}\s+[A-Za-z\u4e00-\u9fff]|"
+    r"Corresponding\s+author|E-?mail\s*[:：]|Present\s+address|Equal\s+contribution|"
+    r"注\s*[:：]|基金项目\s*[:：]|作者简介\s*[:：]|收稿日期\s*[:：]|https?://)",
+    re.IGNORECASE,
+)
+_BARE_PAGE_NUM_RE = re.compile(
+    r"^\s*(?:[-—–•|]\s*)?(?:(?:page|p\.?)\s*)?(?:\d{1,4}(?:\s*(?:/|of|共)\s*\d{1,4})?|"
+    r"[ivxlcdm]{1,6}|第\s*\d+\s*页(?:\s*共\s*\d+\s*页)?)(?:\s*[-—–•|])?\s*$",
+    re.IGNORECASE,
+)
+_INT_TOKEN_RE = re.compile(r"^\d{1,4}$")
+_DASH_EMPTY_RE = re.compile(r"^(?:[\s\-—–/·]+|n/?a|n\.d\.)$", re.IGNORECASE)
+_PERCENT_CELL_RE = re.compile(r"^[+\-−]?\d+(?:,\d{3})*(?:\.\d+)?\s*[%％]$")
+_MEAN_SD_RE = re.compile(
+    r"^[+\-−]?\d+(?:,\d{3})*(?:\.\d+)?\s*(?:±|\+/-|\+\-)\s*\d+(?:\.\d+)?(?:\s*[%％])?$|"
+    r"^[+\-−]?\d+(?:\.\d+)?\s*\(\s*\d+(?:\.\d+)?\s*\)$"
+)
+_CI_RANGE_RE = re.compile(
+    r"^[\[\(]\s*[+\-−]?\d+(?:\.\d+)?\s*[,;–\-~]\s*[+\-−]?\d+(?:\.\d+)?\s*[\]\)]$"
+)
+_PVALUE_RE = re.compile(r"^(?:[pP]\s*[<=>≤≥]\s*)?[<>≤≥]?\s*0?\.\d+\*{1,4}$|^[pP]\s*[<=>≤≥]\s*0?\.\d+$")
+_NUMERIC_RE = re.compile(r"^[+\-−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+\-−]?\d+)?$")
+_DATE_CELL_RE = re.compile(r"^(?:19|20)\d{2}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?$")
+_UNIT_IN_TEXT_RE = re.compile(
+    r"[\(\[（]\s*(%|％|ms|s|min|h|Hz|kHz|MHz|GHz|nm|μm|um|mm|cm|m|km|mg|g|kg|t|"
+    r"mol/L|mmol/L|mg/kg|mg·kg⁻¹|μg/mL|K|°C|eV|keV|MeV|GeV|V|mV|A|mA|W|kW|Pa|kPa|MPa|GPa)\s*[\)\]）]"
+)
+
+# Multi-style academic section patterns
+_ARABIC_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+){0,3})\.?\s+([A-Za-z\u4e00-\u9fff][^\n]{1,100})$")
+_ROMAN_HEADING_RE = re.compile(r"^\s*([IVX]{1,5})\.\s+([A-Z][^\n]{1,100})$")
+_ALPHA_SUBHEADING_RE = re.compile(r"^\s*([A-Z])\.\s+([A-Z][^\n]{1,100})$")
+_APPENDIX_HEADING_RE = re.compile(
+    r"^\s*((?:Appendix|Supplementary\s+(?:Note|Information|Material|Method|Methods))\s+[A-Z0-9]+(?:\.\d+)*)"
+    r"(?:\s*[:.\-—]\s*|\s+)([^\n]{0,100})$",
+    re.IGNORECASE,
+)
+_CN_CHAPTER_RE = re.compile(r"^\s*(第[一二三四五六七八九十百]+[章节])\s*([^\n]{1,80})$")
+_CN_SECTION_RE = re.compile(r"^\s*([一二三四五六七八九十]+)[、.]\s*([^\n]{1,80})$")
+_CN_SUBSECTION_RE = re.compile(r"^\s*[（(]([一二三四五六七八九十]+)[)）]\s*([^\n]{1,80})$")
+_UNNUMBERED_SECTION_KEYWORDS = frozenset({
+    "abstract", "introduction", "background", "related work", "preliminaries",
+    "methods", "methodology", "materials and methods", "experimental", "experiments",
+    "experimental setup", "results", "results and discussion", "discussion",
+    "conclusions", "conclusion", "acknowledgments", "acknowledgements",
+    "references", "bibliography", "appendix", "supplementary information",
+    "extended data", "data availability", "code availability", "ethics statement",
+    "摘要", "引言", "前言", "相关工作", "研究方法", "实验部分", "实验结果",
+    "结果与讨论", "讨论", "结论", "致谢", "参考文献", "附录",
+})
+_EQUATION_NUM_RE = re.compile(r"(?:\(\s*\d+(?:\.\d+)*\s*\)|\[\s*\d+(?:\.\d+)*\s*\])\s*$")
+_MATH_CHAR_RE = re.compile(r"[=+\-−×÷±≤≥≈≠∈∉⊂⊆∪∩∑∏∫∂∇√∞α-ωΑ-Ωℝℕℤ]")
+_SUBSCRIPT_MAP = str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
+_SUPERSCRIPT_MAP = str.maketrans("0123456789+-=()in", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ")
+
+# ---------------------------------------------------------------------------
+# Normalization & Numeric Helpers
+# ---------------------------------------------------------------------------
+
+
+def normalize_text(text: str) -> str:
+    """Normalize NFKC whitespace and case-insensitive tokens without mutating numbers."""
+    s = unicodedata.normalize("NFKC", text or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.lower()
+
+
+def clean_cell(val: str | None) -> str:
+    return re.sub(r"\s+", " ", (val or "")).strip()
+
+
+def parse_numeric_value(raw: str | None) -> Decimal | None:
+    s = unicodedata.normalize("NFKC", (raw or "")).strip()
+    if not s:
+        return None
+    s = s.replace(",", "").replace("−", "-")
+    if s.endswith(("%", "％")):
+        s = s[:-1].strip()
+    if not _NUMERIC_RE.fullmatch(s):
+        return None
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        return None
+
+
+def _interval_overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def interval_iou(a: tuple[float, float], b: tuple[float, float]) -> float:
+    inter = _interval_overlap(a[0], a[1], b[0], b[1])
+    union = max(a[1], b[1]) - min(a[0], b[0])
+    return (inter / union) if union > 0 else 0.0
+
+
+def interval_containment(a: tuple[float, float], b: tuple[float, float]) -> float:
+    inter = _interval_overlap(a[0], a[1], b[0], b[1])
+    min_w = min(a[1] - a[0], b[1] - b[0])
+    return (inter / min_w) if min_w > 0 else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Core Data Structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TextSpan:
+    """Character/span styling unit used for subscript/superscript and font health analysis."""
+
+    text: str
+    bbox: BBox
+    font_size: float = 10.0
+    font_name: str = ""
+    is_bold: bool = False
+    is_italic: bool = False
+    origin_y: float | None = None
+
+
+@dataclass(frozen=True)
+class TextLine:
+    """Single horizontal line of text with geometry and typography metadata."""
+
+    text: str
+    bbox: BBox
+    font_size: float = 10.0
+    is_bold: bool = False
+    is_italic: bool = False
+    rotation: float = 0.0
+    font_name: str = ""
+    spans: tuple[TextSpan, ...] = ()
+
+
+@dataclass(frozen=True)
+class TextBlock:
+    """Layout block on a 1-based physical PDF page."""
+
+    block_id: str
+    page: int
+    physical_page_id: str
+    bbox: BBox
+    text: str
+    lines: tuple[TextLine, ...] = ()
+    avg_font_size: float = 10.0
+    is_bold: bool = False
+    rotation: float = 0.0
+    role: str = "body"
+    extraction_method: str = "synthetic"
+    confidence: float = 1.0
+    health_status: str = "healthy"
+    health_detail: str = ""
+    section_path: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block_id": self.block_id,
+            "page": self.page,
+            "physical_page_id": self.physical_page_id,
+            "bbox": [round(v, 2) for v in self.bbox],
+            "text": self.text,
+            "avg_font_size": round(self.avg_font_size, 2),
+            "is_bold": self.is_bold,
+            "role": self.role,
+            "extraction_method": self.extraction_method,
+            "confidence": round(self.confidence, 4),
+            "health_status": self.health_status,
+            "health_detail": self.health_detail,
+            "section_path": list(self.section_path),
+        }
+
+
+@dataclass(frozen=True)
+class VectorLine:
+    """Vector line segment or thin border rule extracted from a PDF page."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    @property
+    def is_horizontal(self) -> bool:
+        return abs(self.y1 - self.y0) <= 3.5 and abs(self.x1 - self.x0) >= 8.0
+
+    @property
+    def is_vertical(self) -> bool:
+        return abs(self.x1 - self.x0) <= 3.5 and abs(self.y1 - self.y0) >= 8.0
+
+
+@dataclass(frozen=True)
+class WordBox:
+    """Word token with bounding box for table and line reconstruction."""
+
+    text: str
+    bbox: BBox
+    font_size: float = 10.0
+    is_bold: bool = False
+
+
+@dataclass(frozen=True)
+class ImageRegion:
+    """Embedded raster image region on a physical page."""
+
+    image_id: str
+    page: int
+    physical_page_id: str
+    bbox: BBox
+    width_px: int = 0
+    height_px: int = 0
+
+
+@dataclass(frozen=True)
+class TableCellSpan:
+    """Span metadata for merged table cells."""
+
+    row: int
+    col: int
+    rowspan: int = 1
+    colspan: int = 1
+    text: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "row": self.row,
+            "col": self.col,
+            "rowspan": self.rowspan,
+            "colspan": self.colspan,
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True)
+class TableSnapshot:
+    """Immutable snapshot of a single detected table on a 1-based physical page."""
+
+    page: int
+    physical_page_id: str
+    bbox: BBox
+    columns: tuple[BBox, ...]
+    cells: tuple[tuple[str | None, ...], ...]
+    cell_boxes: tuple[tuple[BBox | None, ...], ...] = ()
+    page_width: float = 0.0
+    page_height: float = 0.0
+    text_above: str = ""
+    section_text: str = ""
+    table_index: int = 0
+    caption: str = ""
+    table_label: str | None = None
+    unit_hint: str | None = None
+    extraction_method: str = "lattice_table"
+    header_row_count_hint: int | None = None
+    spans: tuple[TableCellSpan, ...] = ()
+    body_text_below: bool = False
+    body_text_above: bool = False
+    row_source_pages: tuple[tuple[int, str, int, int, BBox], ...] = ()
+    col_source_indices: tuple[int, ...] = ()
+    inherited_basis_meta: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class PageLayout:
+    """Extracted geometric layout of a single physical page."""
+
+    page: int
+    physical_page_id: str
+    width: float
+    height: float
+    blocks: tuple[TextBlock, ...] = ()
+    words: tuple[WordBox, ...] = ()
+    vector_lines: tuple[VectorLine, ...] = ()
+    images: tuple[ImageRegion, ...] = ()
+    tables: tuple[TableSnapshot, ...] = ()
+    raw_text: str = ""
+    extraction_method: str = "synthetic"
+
+
+@dataclass(frozen=True)
+class TextHealthReport:
+    """Zero-LLM integrity report for an extracted text string/block."""
+
+    healthy: bool
+    status: Literal["healthy", "warning", "corrupted"]
+    score: float
+    corrupted_ratio: float
+    cid_count: int
+    pua_count: int
+    replacement_count: int
+    control_count: int
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "healthy": self.healthy,
+            "status": self.status,
+            "score": round(self.score, 4),
+            "corrupted_ratio": round(self.corrupted_ratio, 4),
+            "cid_count": self.cid_count,
+            "pua_count": self.pua_count,
+            "replacement_count": self.replacement_count,
+            "control_count": self.control_count,
+            "reasons": list(self.reasons),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Module 1: Text Health, Formula Sub/Superscript, & Encoding Corruption Check
+# ---------------------------------------------------------------------------
+
+
+def _is_pua_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        0xE000 <= cp <= 0xF8FF
+        or 0xF0000 <= cp <= 0xFFFFD
+        or 0x100000 <= cp <= 0x10FFFD
+    )
+
+
+def _is_bad_control_char(ch: str) -> bool:
+    cp = ord(ch)
+    return (cp < 32 and ch not in ("\t", "\n", "\r")) or cp == 0x7F
+
+
+def assess_text_health(text: str, *, font_names: Sequence[str] = ()) -> TextHealthReport:
+    """Deterministically detect ToUnicode/CID, PUA, replacement, and control-char corruption."""
+    if not text:
+        return TextHealthReport(True, "healthy", 1.0, 0.0, 0, 0, 0, 0, ())
+
+    cid_matches = _CID_TOKEN_RE.findall(text)
+    cid_count = len(cid_matches)
+    pua_count = sum(1 for ch in text if _is_pua_char(ch))
+    replacement_count = text.count("\ufffd")
+    control_count = sum(1 for ch in text if _is_bad_control_char(ch))
+
+    stripped = _CID_TOKEN_RE.sub("X", text)
+    non_ws_len = len(re.sub(r"\s+", "", stripped))
+    bad_tokens = cid_count + pua_count + replacement_count + control_count
+    corrupted_ratio = bad_tokens / max(1, non_ws_len)
+
+    reasons: list[str] = []
+    if cid_count:
+        reasons.append(f"cid_tokens:{cid_count}")
+    if pua_count:
+        reasons.append(f"pua_chars:{pua_count}")
+    if replacement_count:
+        reasons.append(f"replacement_fffd:{replacement_count}")
+    if control_count:
+        reasons.append(f"control_chars:{control_count}")
+
+    lower_fonts = " ".join(font_names).lower()
+    legacy_symbol_font = any(
+        tok in lower_fonts for tok in ("symbol", "mtextra", "wingdings", "webdings", "zapfdingbats")
+    )
+    if legacy_symbol_font and bad_tokens > 0:
+        reasons.append("legacy_symbol_font_mapping_gap")
+
+    if bad_tokens == 0:
+        return TextHealthReport(True, "healthy", 1.0, 0.0, 0, 0, 0, 0, ())
+
+    is_corrupted = (
+        cid_count >= 2
+        or pua_count >= 2
+        or replacement_count >= 2
+        or control_count >= 2
+        or corrupted_ratio >= 0.12
+    )
+    if is_corrupted:
+        score = max(0.0, 1.0 - min(1.0, corrupted_ratio * 2.0))
+        return TextHealthReport(
+            healthy=False,
+            status="corrupted",
+            score=score,
+            corrupted_ratio=corrupted_ratio,
+            cid_count=cid_count,
+            pua_count=pua_count,
+            replacement_count=replacement_count,
+            control_count=control_count,
+            reasons=tuple(reasons),
+        )
+
+    score = max(0.5, 1.0 - corrupted_ratio)
+    return TextHealthReport(
+        healthy=True,
+        status="warning",
+        score=score,
+        corrupted_ratio=corrupted_ratio,
+        cid_count=cid_count,
+        pua_count=pua_count,
+        replacement_count=replacement_count,
+        control_count=control_count,
+        reasons=tuple(reasons),
+    )
+
+
+def reconstruct_line_from_spans(spans: Sequence[TextSpan]) -> str:
+    """Reconstruct chemical/math subscripts and superscripts from span size & baseline offset."""
+    if not spans:
+        return ""
+    ordered = sorted(spans, key=lambda s: s.bbox[0])
+    sizes = [s.font_size for s in ordered if s.font_size > 0 and s.text.strip()]
+    if not sizes:
+        return "".join(s.text for s in ordered)
+    base_size = max(sizes)
+    normal_centers = [
+        (s.bbox[1] + s.bbox[3]) / 2.0
+        for s in ordered
+        if s.text.strip() and s.font_size >= 0.85 * base_size
+    ]
+    if not normal_centers:
+        return "".join(s.text for s in ordered)
+    base_yc = statistics.median(normal_centers)
+
+    out: list[str] = []
+    for sp in ordered:
+        txt = sp.text
+        if not txt:
+            continue
+        yc = (sp.bbox[1] + sp.bbox[3]) / 2.0
+        dy = yc - base_yc
+        if sp.font_size <= 0.80 * base_size and txt.strip():
+            core = txt.strip()
+            if dy < -0.18 * base_size:
+                if all(ch in "0123456789+-=()in" for ch in core):
+                    out.append(core.translate(_SUPERSCRIPT_MAP))
+                else:
+                    out.append(f"^{{{core}}}")
+                continue
+            if dy > 0.18 * base_size:
+                if all(ch in "0123456789+-=()" for ch in core):
+                    out.append(core.translate(_SUBSCRIPT_MAP))
+                else:
+                    out.append(f"_{{{core}}}")
+                continue
+        out.append(txt)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+def is_complex_display_formula(block: TextBlock) -> bool:
+    """Identify standalone display math blocks whose 2D structure may require visual/human check."""
+    text = block.text.strip()
+    if not text:
+        return False
+    if block.role == "caption":
+        return False
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    has_eq_num = bool(_EQUATION_NUM_RE.search(text))
+    math_hits = len(_MATH_CHAR_RE.findall(text))
+    short_stacked_lines = len(lines) >= 3 and sum(1 for ln in lines if len(ln.strip()) <= 12) >= 2
+    health = assess_text_health(text)
+    if (has_eq_num or math_hits >= 4) and (short_stacked_lines or not health.healthy):
+        return True
+    if math_hits >= 6 and len(text) <= 220 and not text.endswith((".", "。", ",", ";")):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Module 2: Noise Filtering (Header/Footer/Line Numbers) vs Footnote/Caption
+# ---------------------------------------------------------------------------
+
+
+def _norm_for_repetition(text: str) -> str:
+    s = unicodedata.normalize("NFKC", text or "").strip().lower()
+    s = re.sub(r"\d+", "<N>", s)
+    return re.sub(r"\s+", " ", s)
+
+
+def compute_body_font_size(pages: Sequence[PageLayout]) -> float:
+    """Estimate document body font size weighted by character counts in central page bands."""
+    weighted_sizes: list[tuple[float, int]] = []
+    for pg in pages:
+        h = pg.height or 1.0
+        for blk in pg.blocks:
+            yc_norm = ((blk.bbox[1] + blk.bbox[3]) / 2.0) / h
+            if 0.12 <= yc_norm <= 0.88 and blk.avg_font_size > 0:
+                n_chars = len(blk.text.strip())
+                if n_chars >= 10:
+                    weighted_sizes.append((round(blk.avg_font_size, 1), n_chars))
+    if not weighted_sizes:
+        return 10.0
+    counter: Counter[float] = Counter()
+    for sz, cnt in weighted_sizes:
+        counter[sz] += cnt
+    return counter.most_common(1)[0][0]
+
+
+def _block_has_short_rule_above(block: TextBlock, page: PageLayout) -> bool:
+    """Detect short horizontal footnote separator lines shortly above a bottom block."""
+    w = page.width or 1.0
+    bx0, by0, bx1, _ = block.bbox
+    for line in page.vector_lines:
+        if not line.is_horizontal:
+            continue
+        seg_w = abs(line.x1 - line.x0)
+        ly = (line.y0 + line.y1) / 2.0
+        if 0.08 * w <= seg_w <= 0.50 * w and 0.0 <= (by0 - ly) <= 24.0:
+            if _interval_overlap(bx0, bx1, min(line.x0, line.x1), max(line.x0, line.x1)) > 0:
+                return True
+    return False
+
+
+def _detect_margin_line_number_blocks(page: PageLayout) -> set[str]:
+    """Identify narrow outer-margin integer sequences (manuscript review line numbers)."""
+    w = page.width or 1.0
+    marked: set[str] = set()
+    left_cands: list[TextBlock] = []
+    right_cands: list[TextBlock] = []
+
+    for blk in page.blocks:
+        bw = blk.bbox[2] - blk.bbox[0]
+        if bw / w > 0.075:
+            continue
+        lines = [ln.strip() for ln in blk.text.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        int_lines = [int(ln) for ln in lines if _INT_TOKEN_RE.fullmatch(ln)]
+        if len(int_lines) == len(lines):
+            if len(int_lines) >= 3 and all(int_lines[i] <= int_lines[i + 1] for i in range(len(int_lines) - 1)):
+                if blk.bbox[2] / w <= 0.12 or blk.bbox[0] / w >= 0.88:
+                    marked.add(blk.block_id)
+                    continue
+            if len(int_lines) == 1:
+                if blk.bbox[2] / w <= 0.12:
+                    left_cands.append(blk)
+                elif blk.bbox[0] / w >= 0.88:
+                    right_cands.append(blk)
+
+    for side_cands in (left_cands, right_cands):
+        if len(side_cands) >= 3:
+            ordered = sorted(side_cands, key=lambda b: b.bbox[1])
+            vals = [int(b.text.strip()) for b in ordered]
+            monotone = sum(1 for i in range(len(vals) - 1) if 0 < vals[i + 1] - vals[i] <= 10)
+            if monotone >= len(vals) - 2:
+                marked.update(b.block_id for b in ordered)
+    return marked
+
+
+def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayout, ...]:
+    """Classify running headers/footers, line numbers, stamps, footnotes, captions, and health."""
+    if not pages:
+        return ()
+    total_pages = len(pages)
+    body_size = compute_body_font_size(pages)
+    min_repeat = 2 if total_pages <= 3 else max(2, math.ceil(0.35 * total_pages))
+
+    top_occ: dict[str, list[tuple[int, float]]] = {}
+    bot_occ: dict[str, list[tuple[int, float]]] = {}
+
+    for pg in pages:
+        h = pg.height or 1.0
+        for blk in pg.blocks:
+            txt = blk.text.strip()
+            if not txt or len(txt) > 160 or _CAPTION_RE.match(txt):
+                continue
+            key = _norm_for_repetition(txt)
+            if not key:
+                continue
+            y0n, y1n = blk.bbox[1] / h, blk.bbox[3] / h
+            ycn = (y0n + y1n) / 2.0
+            if y0n < 0.12 and y1n < 0.18:
+                top_occ.setdefault(key, []).append((pg.page, ycn))
+            elif y1n > 0.88 and y0n > 0.82:
+                bot_occ.setdefault(key, []).append((pg.page, ycn))
+
+    def _is_repeating(occ_map: dict[str, list[tuple[int, float]]], key: str) -> bool:
+        occ = occ_map.get(key, [])
+        distinct_pages = {p for p, _ in occ}
+        if len(distinct_pages) >= min_repeat:
+            return True
+        if total_pages >= 4 and len(distinct_pages) >= 2:
+            # Alternating odd/even page running headers appear at near-identical y across >=2 same-parity pages
+            ys = [y for _, y in occ]
+            if max(ys) - min(ys) <= 0.025 and (
+                len([p for p in distinct_pages if p % 2 == 0]) >= 2
+                or len([p for p in distinct_pages if p % 2 == 1]) >= 2
+            ):
+                return True
+        return False
+
+    rep_top = {k for k in top_occ if _is_repeating(top_occ, k)}
+    rep_bot = {k for k in bot_occ if _is_repeating(bot_occ, k)}
+
+    updated_pages: list[PageLayout] = []
+    for pg in pages:
+        w = pg.width or 1.0
+        h = pg.height or 1.0
+        line_num_ids = _detect_margin_line_number_blocks(pg)
+        new_blocks: list[TextBlock] = []
+
+        for blk in pg.blocks:
+            txt = blk.text.strip()
+            bw = blk.bbox[2] - blk.bbox[0]
+            bh = blk.bbox[3] - blk.bbox[1]
+            y0n, y1n = blk.bbox[1] / h, blk.bbox[3] / h
+            x0n, x1n = blk.bbox[0] / w, blk.bbox[2] / w
+            key = _norm_for_repetition(txt)
+
+            # Health assessment
+            font_names = [sp.font_name for ln in blk.lines for sp in ln.spans if sp.font_name]
+            health = assess_text_health(txt, font_names=font_names)
+            health_detail = ",".join(health.reasons)
+
+            role = blk.role
+            conf = blk.confidence
+
+            if blk.block_id in line_num_ids:
+                role = "line_number"
+            elif abs(blk.rotation) in (90, 270) or (
+                bh > 3.0 * max(1.0, bw) and (x1n <= 0.10 or x0n >= 0.90) and len(txt) >= 4
+            ):
+                role = "margin_stamp"
+            elif _CAPTION_RE.match(txt):
+                role = "caption"
+            elif y0n < 0.12 and y1n < 0.18 and (
+                key in rep_top or (_BARE_PAGE_NUM_RE.fullmatch(txt) and y1n <= 0.11)
+            ):
+                role = "running_header"
+            elif y1n > 0.88 and y0n > 0.82 and (
+                key in rep_bot or (_BARE_PAGE_NUM_RE.fullmatch(txt) and y0n >= 0.89)
+            ):
+                role = "running_footer"
+            elif y0n >= 0.65 and (
+                _FOOTNOTE_START_RE.match(txt)
+                or (
+                    blk.avg_font_size <= 0.88 * body_size
+                    and (
+                        _block_has_short_rule_above(blk, pg)
+                        or (y0n >= 0.80 and len(txt) <= 450)
+                    )
+                )
+            ):
+                role = "footnote"
+            elif is_complex_display_formula(blk):
+                role = "display_formula"
+
+            if not health.healthy:
+                conf = min(conf, max(0.10, health.score))
+
+            new_blocks.append(
+                dataclasses.replace(
+                    blk,
+                    role=role,
+                    confidence=conf,
+                    health_status=health.status,
+                    health_detail=health_detail,
+                )
+            )
+
+        updated_pages.append(dataclasses.replace(pg, blocks=tuple(new_blocks)))
+    return tuple(updated_pages)
+
+
+# ---------------------------------------------------------------------------
+# Module 3: Recursive XY-Cut Reading Order (Wide-Span + Multi-Column Safe)
+# ---------------------------------------------------------------------------
+
+
+def _merge_intervals(intervals: Sequence[tuple[float, float]], *, min_gap: float) -> list[tuple[float, float]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda iv: (iv[0], iv[1]))
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + min_gap:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def xy_cut_order(
+    blocks: Sequence[TextBlock],
+    page_width: float,
+    page_height: float,
+) -> tuple[TextBlock, ...]:
+    """Sort blocks in human reading order using Recursive XY-Cut with wide-span splitting."""
+    if len(blocks) <= 1:
+        return tuple(blocks)
+
+    min_x_gap = max(6.0, 0.012 * max(1.0, page_width))
+
+    def _split_by_bands(
+        group: list[TextBlock],
+        bands: Sequence[tuple[float, float]],
+        *,
+        axis: int,
+        pad: float = 0.1,
+    ) -> list[TextBlock] | None:
+        if len(bands) < 2:
+            return None
+        ordered: list[TextBlock] = []
+        for bs, be in bands:
+            sub = [
+                b for b in group
+                if bs - pad <= ((b.bbox[axis] + b.bbox[axis + 2]) / 2.0) <= be + pad
+            ]
+            if not sub or len(sub) == len(group):
+                return None
+            ordered.extend(_recurse(sub))
+        return ordered if len(ordered) == len(group) else None
+
+    def _recurse(group: list[TextBlock]) -> list[TextBlock]:
+        if len(group) <= 1:
+            return group
+
+        rx0 = min(b.bbox[0] for b in group)
+        rx1 = max(b.bbox[2] for b in group)
+        rw = max(1.0, rx1 - rx0)
+        has_wide = any((b.bbox[2] - b.bbox[0]) >= 0.55 * rw for b in group)
+
+        # 1. Without wide-spanning blocks, split columns (X) first so aligned paragraphs read down each column.
+        if not has_wide:
+            x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
+            if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
+                return split
+
+        # 2. Horizontal Y-cuts (separates full-width banners, wide figures, column bands)
+        y_bands = _merge_intervals([(b.bbox[1], b.bbox[3]) for b in group], min_gap=0.5)
+        if (split := _split_by_bands(group, y_bands, axis=1)) is not None:
+            return split
+
+        # 3. Vertical X-cuts (even if wide blocks existed inside a single column)
+        x_bands = _merge_intervals([(b.bbox[0], b.bbox[2]) for b in group], min_gap=min_x_gap)
+        if (split := _split_by_bands(group, x_bands, axis=0)) is not None:
+            return split
+
+        # 4. Wide-span block splitting (handles wide titles/figures touching column y-bounds)
+        wide_blocks = sorted(
+            (b for b in group if (b.bbox[2] - b.bbox[0]) >= 0.55 * rw),
+            key=lambda b: b.bbox[1],
+        )
+        narrow_blocks = [b for b in group if (b.bbox[2] - b.bbox[0]) < 0.52 * rw]
+        if wide_blocks and narrow_blocks:
+            pivot = wide_blocks[0]
+            above = [b for b in group if b is not pivot and ((b.bbox[1] + b.bbox[3]) / 2.0) < pivot.bbox[1]]
+            below = [b for b in group if b is not pivot and b not in above]
+            if above or below:
+                return _recurse(above) + [pivot] + _recurse(below)
+
+        # 5. Slight-overhang column fallback (erode x-bounds slightly to ignore minor gutter protrusion)
+        eroded_x = [
+            (min(b.bbox[0] + 3.0, (b.bbox[0] + b.bbox[2]) / 2.0), max(b.bbox[2] - 3.0, (b.bbox[0] + b.bbox[2]) / 2.0))
+            for b in group
+        ]
+        ex_bands = _merge_intervals(eroded_x, min_gap=max(2.0, min_x_gap * 0.5))
+        if (split := _split_by_bands(group, ex_bands, axis=0, pad=3.5)) is not None:
+            return split
+
+        # 6. Deterministic top-to-bottom, left-to-right fallback
+        return sorted(group, key=lambda b: (round(b.bbox[1] / 6.0), b.bbox[0], b.bbox[1]))
+
+    body_and_captions = [
+        b for b in blocks
+        if b.role not in ("running_header", "running_footer", "line_number", "margin_stamp", "footnote")
+    ]
+    footnotes = sorted(
+        (b for b in blocks if b.role == "footnote"),
+        key=lambda b: (b.bbox[1], b.bbox[0]),
+    )
+    return tuple(_recurse(body_and_captions) + footnotes)
+
+
+# ---------------------------------------------------------------------------
+# Module 4: Booktabs Three-Line & Ruled Table Extraction
+# ---------------------------------------------------------------------------
+
+
+def _cluster_words_into_lines(words: Sequence[WordBox]) -> list[list[WordBox]]:
+    if not words:
+        return []
+    heights = [max(2.0, w.bbox[3] - w.bbox[1]) for w in words]
+    tol = max(2.0, 0.45 * statistics.median(heights))
+    ordered = sorted(words, key=lambda w: ((w.bbox[1] + w.bbox[3]) / 2.0, w.bbox[0]))
+    lines: list[list[WordBox]] = []
+    line_y_sum: list[float] = []
+    for w in ordered:
+        yc = (w.bbox[1] + w.bbox[3]) / 2.0
+        if not lines or abs(yc - (line_y_sum[-1] / len(lines[-1]))) > tol:
+            lines.append([w])
+            line_y_sum.append(yc)
+        else:
+            lines[-1].append(w)
+            line_y_sum[-1] += yc
+    for ln in lines:
+        ln.sort(key=lambda w: w.bbox[0])
+    return lines
+
+
+def _merge_line_words_to_fragments(line_words: Sequence[WordBox]) -> list[WordBox]:
+    if not line_words:
+        return []
+    heights = [max(2.0, w.bbox[3] - w.bbox[1]) for w in line_words]
+    gap_tol = max(4.5, 0.80 * statistics.median(heights))
+    frags: list[WordBox] = [line_words[0]]
+    for w in line_words[1:]:
+        prev = frags[-1]
+        if w.bbox[0] - prev.bbox[2] <= gap_tol:
+            frags[-1] = WordBox(
+                text=f"{prev.text} {w.text}".strip(),
+                bbox=(
+                    min(prev.bbox[0], w.bbox[0]),
+                    min(prev.bbox[1], w.bbox[1]),
+                    max(prev.bbox[2], w.bbox[2]),
+                    max(prev.bbox[3], w.bbox[3]),
+                ),
+                font_size=max(prev.font_size, w.font_size),
+                is_bold=prev.is_bold or w.is_bold,
+            )
+        else:
+            frags.append(w)
+    return frags
+
+
+def _find_caption_and_body_context(
+    table_bbox: BBox,
+    page: int,
+    blocks: Sequence[TextBlock],
+    page_height: float,
+) -> tuple[str, str | None, str | None, str, str, bool, bool]:
+    """Locate nearest caption above/below table, text_above, section_text, and prose guards."""
+    tx0, ty0, tx1, ty1 = table_bbox
+    above_blocks = [
+        b for b in blocks
+        if b.role not in ("running_header", "running_footer", "line_number", "margin_stamp")
+        and ((b.bbox[1] + b.bbox[3]) / 2.0) <= ty0 + 2.0
+    ]
+    above_blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+    text_above = "\n".join(b.text for b in above_blocks)
+
+    # Local section text: last few blocks directly above the table (filtered to horizontal overlap if narrow col)
+    overlapping_above = [
+        b for b in above_blocks
+        if _interval_overlap(tx0 - 20.0, tx1 + 20.0, b.bbox[0], b.bbox[2]) > 0
+        or (b.bbox[2] - b.bbox[0]) >= 0.55 * (tx1 - tx0)
+    ]
+    recent_above = overlapping_above[-4:]
+    section_text = "\n".join(b.text for b in recent_above)
+
+    caption = ""
+    table_label: str | None = None
+    for b in reversed(recent_above):
+        if _CAPTION_RE.match(b.text.strip()) and (ty0 - b.bbox[3]) <= 0.14 * max(1.0, page_height):
+            caption = b.text.strip()
+            m = _TABLE_LABEL_RE.search(caption)
+            if m:
+                table_label = normalize_text(m.group(1) or m.group(2))
+            break
+    if not caption and recent_above:
+        last_line = recent_above[-1]
+        if _CONTINUATION_MARKER_RE.search(last_line.text) and (ty0 - last_line.bbox[3]) <= 0.12 * max(1.0, page_height):
+            caption = last_line.text.strip()
+            m = _TABLE_LABEL_RE.search(caption)
+            if m:
+                table_label = normalize_text(m.group(1) or m.group(2))
+
+    unit_hint: str | None = None
+    for src in (caption, section_text):
+        um = _UNIT_IN_TEXT_RE.search(src)
+        if um:
+            unit_hint = um.group(1)
+            break
+
+    # Detect narrative prose directly above (top-of-page guard) or below (bottom-of-page guard)
+    body_text_above = any(
+        b.role == "body"
+        and len(b.text.strip()) >= 50
+        and not _CAPTION_RE.match(b.text.strip())
+        and not _CONTINUATION_MARKER_RE.search(b.text.strip())
+        and not _UNIT_IN_TEXT_RE.fullmatch(b.text.strip())
+        for b in overlapping_above
+    )
+    below_blocks = [
+        b for b in blocks
+        if b.role == "body"
+        and b.bbox[1] >= ty1 - 2.0
+        and _interval_overlap(tx0 - 20.0, tx1 + 20.0, b.bbox[0], b.bbox[2]) > 0
+        and len(b.text.strip()) >= 50
+        and not _CAPTION_RE.match(b.text.strip())
+    ]
+    body_text_below = bool(below_blocks)
+    return caption, table_label, unit_hint, text_above, section_text, body_text_above, body_text_below
+
+
+def extract_booktabs_tables_from_page(
+    page_layout: PageLayout,
+    *,
+    existing_tables: Sequence[TableSnapshot] = (),
+) -> tuple[TableSnapshot, ...]:
+    """Detect and reconstruct three-line (booktabs) tables via horizontal rules + data-row X-projection."""
+    words = page_layout.words
+    if not words:
+        return ()
+
+    w = page_layout.width or 1.0
+    h = page_layout.height or 1.0
+    min_rule_w = max(60.0, 0.16 * w)
+
+    raw_h = [
+        (min(ln.x0, ln.x1), (ln.y0 + ln.y1) / 2.0, max(ln.x0, ln.x1))
+        for ln in page_layout.vector_lines
+        if ln.is_horizontal and abs(ln.x1 - ln.x0) >= 15.0
+    ]
+    if not raw_h:
+        return ()
+
+    # Merge broken horizontal segments on the same baseline (e.g. cmidrules or split borders)
+    raw_h.sort(key=lambda r: (r[1], r[0]))
+    merged_rules: list[tuple[float, float, float]] = []
+    for x0, y, x1 in raw_h:
+        placed = False
+        for idx, (mx0, my, mx1) in enumerate(merged_rules):
+            if abs(y - my) <= 2.5 and x0 <= mx1 + 8.0 and x1 >= mx0 - 8.0:
+                merged_rules[idx] = (min(mx0, x0), (my + y) / 2.0, max(mx1, x1))
+                placed = True
+                break
+        if not placed:
+            merged_rules.append((x0, y, x1))
+
+    # Full-span candidate rules
+    major_rules = sorted(
+        [r for r in merged_rules if (r[2] - r[0]) >= min_rule_w],
+        key=lambda r: r[1],
+    )
+    if not major_rules:
+        return ()
+
+    # Group consecutive vertically compatible rules unless separated by prose/new caption
+    groups: list[list[tuple[float, float, float]]] = [[major_rules[0]]]
+    for r in major_rules[1:]:
+        prev = groups[-1][-1]
+        dy = r[1] - prev[1]
+        x_cont = interval_containment((prev[0], prev[2]), (r[0], r[2]))
+        has_intervening_prose = any(
+            b.role == "body"
+            and prev[1] + 2.0 < b.bbox[1] < b.bbox[3] < r[1] - 2.0
+            and len(b.text.strip()) >= 80
+            for b in page_layout.blocks
+        )
+        if 4.0 <= dy <= 0.48 * h and x_cont >= 0.55 and not has_intervening_prose:
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+
+    snapshots: list[TableSnapshot] = []
+    next_table_idx = len(existing_tables)
+
+    for grp in groups:
+        if len(grp) < 2:
+            continue
+        tx0 = min(r[0] for r in grp) - 3.0
+        tx1 = max(r[2] for r in grp) + 3.0
+        ty0 = grp[0][1] - 2.0
+        ty1 = grp[-1][1] + 2.0
+        cand_bbox: BBox = (max(0.0, tx0), max(0.0, ty0), min(w, tx1), min(h, ty1))
+
+        # Skip if already extracted by a lattice table detector
+        if any(
+            (_interval_overlap(cand_bbox[0], cand_bbox[2], ex.bbox[0], ex.bbox[2])
+             * _interval_overlap(cand_bbox[1], cand_bbox[3], ex.bbox[1], ex.bbox[3]))
+            / max(1.0, (cand_bbox[2] - cand_bbox[0]) * (cand_bbox[3] - cand_bbox[1])) >= 0.50
+            for ex in existing_tables
+        ):
+            continue
+
+        table_words = [
+            wb for wb in words
+            if wb.bbox[0] >= cand_bbox[0] - 4.0
+            and wb.bbox[2] <= cand_bbox[2] + 4.0
+            and wb.bbox[1] >= cand_bbox[1] - 2.0
+            and wb.bbox[3] <= cand_bbox[3] + 2.0
+        ]
+        vis_lines = _cluster_words_into_lines(table_words)
+        if len(vis_lines) < 2:
+            continue
+
+        frag_lines = [_merge_line_words_to_fragments(ln) for ln in vis_lines]
+        line_ys = [
+            sum((f.bbox[1] + f.bbox[3]) / 2.0 for f in fl) / len(fl)
+            for fl in frag_lines if fl
+        ]
+        frag_lines = [fl for fl in frag_lines if fl]
+
+        # Identify midrule separating header from data rows using header-above / data-below invariants
+        mid_y: float | None = None
+        table_h = max(1.0, grp[-1][1] - grp[0][1])
+        if len(grp) >= 3:
+            for r in grp[1:-1]:
+                above_cnt = sum(1 for y in line_ys if y < r[1])
+                below_cnt = sum(1 for y in line_ys if y > r[1])
+                if 1 <= above_cnt <= 4 and below_cnt >= 1 and (r[1] - grp[0][1]) <= 0.65 * table_h:
+                    mid_y = r[1]
+                    break
+
+        if mid_y is not None:
+            header_idx_end = sum(1 for y in line_ys if y < mid_y)
+        else:
+            header_idx_end = 1 if len(frag_lines) >= 2 else 0
+
+        # Project leaf columns from data lines (below midrule) so spanning headers don't bridge gaps
+        proj_lines = frag_lines[header_idx_end:] if header_idx_end < len(frag_lines) else frag_lines
+        if not proj_lines:
+            proj_lines = frag_lines
+        # Exclude single-fragment wide subheader lines when discovering leaf columns
+        col_proj_ivs = [
+            (f.bbox[0], f.bbox[2])
+            for fl in proj_lines
+            if len(fl) >= 2
+            for f in fl
+        ]
+        if not col_proj_ivs:
+            col_proj_ivs = [(f.bbox[0], f.bbox[2]) for fl in frag_lines for f in fl]
+        col_intervals = _merge_intervals(col_proj_ivs, min_gap=2.0)
+        if len(col_intervals) < 2:
+            continue
+
+        col_boxes = tuple((iv[0], ty0, iv[1], ty1) for iv in col_intervals)
+        n_cols = len(col_boxes)
+
+        # Voronoi column territories extend into half-gutters so centered multi-column headers are mapped cleanly.
+        territories: list[tuple[float, float]] = []
+        for c_idx in range(n_cols):
+            left_bound = cand_bbox[0] if c_idx == 0 else (col_intervals[c_idx - 1][1] + col_intervals[c_idx][0]) / 2.0
+            right_bound = cand_bbox[2] if c_idx == n_cols - 1 else (col_intervals[c_idx][1] + col_intervals[c_idx + 1][0]) / 2.0
+            territories.append((left_bound, right_bound))
+
+        cells: list[tuple[str, ...]] = []
+        cell_boxes: list[tuple[BBox | None, ...]] = []
+        spans: list[TableCellSpan] = []
+
+        for r_idx, fl in enumerate(frag_lines):
+            row_vals = [""] * n_cols
+            row_bxs: list[BBox | None] = [None] * n_cols
+            for frag in fl:
+                fx0, fy0, fx1, fy1 = frag.bbox
+                frag_w = max(1.0, fx1 - fx0)
+                t_overlaps = [
+                    (c_idx, _interval_overlap(fx0, fx1, terr[0], terr[1]))
+                    for c_idx, terr in enumerate(territories)
+                ]
+                covered = [
+                    c_idx for c_idx, ov in t_overlaps
+                    if ov >= 6.0 and (ov / frag_w) >= 0.20
+                ]
+                if not covered:
+                    fc = (fx0 + fx1) / 2.0
+                    covered = [min(range(n_cols), key=lambda c: abs(fc - (col_boxes[c][0] + col_boxes[c][2]) / 2.0))]
+                start_col = covered[0]
+                if len(covered) > 1:
+                    spans.append(
+                        TableCellSpan(
+                            row=r_idx,
+                            col=start_col,
+                            rowspan=1,
+                            colspan=covered[-1] - start_col + 1,
+                            text=frag.text,
+                        )
+                    )
+                prev_txt = row_vals[start_col]
+                row_vals[start_col] = f"{prev_txt} {frag.text}".strip() if prev_txt else frag.text
+                prev_bx = row_bxs[start_col]
+                row_bxs[start_col] = (
+                    frag.bbox if prev_bx is None
+                    else (min(prev_bx[0], fx0), min(prev_bx[1], fy0), max(prev_bx[2], fx1), max(prev_bx[3], fy1))
+                )
+            cells.append(tuple(row_vals))
+            cell_boxes.append(tuple(row_bxs))
+
+        caption, table_label, unit_hint, text_above, section_text, body_above, body_below = (
+            _find_caption_and_body_context(cand_bbox, page_layout.page, page_layout.blocks, h)
+        )
+        snapshots.append(
+            TableSnapshot(
+                page=page_layout.page,
+                physical_page_id=page_layout.physical_page_id,
+                bbox=cand_bbox,
+                columns=col_boxes,
+                cells=tuple(cells),
+                cell_boxes=tuple(cell_boxes),
+                page_width=w,
+                page_height=h,
+                text_above=text_above,
+                section_text=section_text,
+                table_index=next_table_idx,
+                caption=caption,
+                table_label=table_label,
+                unit_hint=unit_hint,
+                extraction_method="booktabs_vector",
+                header_row_count_hint=header_idx_end if mid_y is not None else None,
+                spans=tuple(spans),
+                body_text_below=body_below,
+                body_text_above=body_above,
+            )
+        )
+        next_table_idx += 1
+
+    return tuple(snapshots)
+
+
+# ---------------------------------------------------------------------------
+# Module 5: Font Clustering & Multi-Style Scientific Section Tree
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ScanCoverage:
+    """Coverage record for deterministic page scanning."""
+
+    total_pages: int
+    scanned_pages: int
+    failed_pages: tuple[int, ...] = ()
+    corrupted_blocks: int = 0
+    ocr_pages_attempted: int = 0
+
+
+@dataclass(frozen=True)
+class SectionEntry:
+    """Single hierarchical section entry in the document tree."""
+
+    title: str
+    level: int
+    start_page: int
+    end_page: int
+    kind: str
+    source: str = "heading_font_cluster"
+    anchor_text: str = ""
+    block_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": self.title,
+            "level": self.level,
+            "start_page": self.start_page,
+            "end_page": self.end_page,
+            "kind": self.kind,
+            "source": self.source,
+            "anchor_text": self.anchor_text,
+        }
+
+
+@dataclass(frozen=True)
+class SectionIndex:
+    """Immutable hierarchical section index across physical pages."""
+
+    entries: tuple[SectionEntry, ...]
+    coverage: ScanCoverage
+    body_font_size: float = 10.0
+
+    def entries_for_page(self, page: int) -> tuple[SectionEntry, ...]:
+        return tuple(e for e in self.entries if e.start_page <= page <= e.end_page)
+
+    def section_for_page(self, page: int) -> SectionEntry | None:
+        covering = self.entries_for_page(page)
+        if not covering:
+            return None
+        return max(covering, key=lambda e: (e.level, e.start_page))
+
+    def is_same_section(self, page_a: int, page_b: int) -> bool:
+        sa = self.section_for_page(page_a)
+        sb = self.section_for_page(page_b)
+        if sa is None or sb is None:
+            return False
+        return sa.title == sb.title and sa.level == sb.level
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "body_font_size": round(self.body_font_size, 2),
+            "coverage": dataclasses.asdict(self.coverage),
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+def _classify_scientific_heading(
+    block: TextBlock,
+    *,
+    body_font_size: float,
+    is_first_page_top: bool,
+) -> tuple[int, str] | None:
+    """Detect section level and kind using numbering grammar + relative typography."""
+    if block.role in (
+        "running_header", "running_footer", "line_number",
+        "margin_stamp", "footnote", "caption", "display_formula", "table",
+    ):
+        return None
+    text = re.sub(r"\s+", " ", block.text).strip()
+    if not text or len(text) > 120 or _CAPTION_RE.match(text):
+        return None
+    if text.endswith((".", "。", ",", ";", "?", "!")) and not re.match(r"^\d+\.\d+", text):
+        # Likely prose sentence unless very large font title
+        if block.avg_font_size < 1.25 * body_font_size:
+            return None
+
+    size_ratio = block.avg_font_size / max(1.0, body_font_size)
+    norm = normalize_text(text)
+
+    if is_first_page_top and size_ratio >= 1.32 and len(text) >= 8 and not _ARABIC_HEADING_RE.match(text):
+        return (1, "document_title")
+
+    if m := _APPENDIX_HEADING_RE.match(text):
+        dot_depth = m.group(1).count(".") + 1
+        return (min(3, dot_depth), "appendix")
+
+    if m := _CN_CHAPTER_RE.match(text):
+        return (1, "section")
+    if m := _CN_SECTION_RE.match(text):
+        return (1 if size_ratio >= 1.08 or block.is_bold else 2, "section")
+    if m := _CN_SUBSECTION_RE.match(text):
+        return (2, "subsection")
+
+    if m := _ARABIC_HEADING_RE.match(text):
+        num_str = m.group(1)
+        first_num = int(num_str.split(".")[0])
+        # Reject years (e.g. "2024 Global...") or large numbers pretending to be sections
+        if first_num <= 30 and (size_ratio >= 1.03 or block.is_bold or norm.split(" ", 1)[-1] in _UNNUMBERED_SECTION_KEYWORDS):
+            depth = min(4, num_str.count(".") + 1)
+            return (depth, "section" if depth == 1 else "subsection")
+
+    if m := _ROMAN_HEADING_RE.match(text):
+        if size_ratio >= 1.03 or block.is_bold or text.isupper():
+            return (1, "section")
+
+    if m := _ALPHA_SUBHEADING_RE.match(text):
+        if (size_ratio >= 1.02 or block.is_bold) and len(text) <= 80:
+            return (2, "subsection")
+
+    # Unnumbered structural academic sections
+    if norm in _UNNUMBERED_SECTION_KEYWORDS and (size_ratio >= 1.02 or block.is_bold or text.isupper()):
+        return (1, "backmatter" if norm in {"references", "bibliography", "acknowledgments", "acknowledgements", "参考文献", "致谢"} else "section")
+
+    # Pure font-clustering fallback for unnumbered bold/large subheadings
+    if size_ratio >= 1.22 and len(text) <= 90 and len(text.split()) <= 14:
+        return (1, "section")
+    if block.is_bold and size_ratio >= 1.08 and len(text) <= 70 and len(text.split()) <= 10:
+        return (2, "subsection")
+
+    return None
+
+
+def build_scientific_section_index(
+    ordered_pages: Sequence[PageLayout],
+    *,
+    bookmarks: Sequence[tuple[str, int, int]] = (),
+    failed_pages: Iterable[int] = (),
+    corrupted_blocks: int = 0,
+    ocr_pages_attempted: int = 0,
+) -> tuple[SectionIndex, tuple[PageLayout, ...]]:
+    """Build hierarchical SectionIndex and attach reading-order `section_path` to every block."""
+    body_size = compute_body_font_size(ordered_pages)
+    max_page = max((pg.page for pg in ordered_pages), default=0)
+    failed = tuple(sorted(set(int(p) for p in failed_pages)))
+    scanned = sum(1 for pg in ordered_pages if pg.blocks or pg.raw_text.strip())
+
+    raw_entries: list[tuple[int, int, str, str, str, str, str | None]] = []
+    # (page, level, title, kind, source, anchor, block_id)
+
+    for title, page_num, level in bookmarks:
+        if 1 <= page_num <= max(1, max_page):
+            raw_entries.append((page_num, max(1, level), title.strip(), "bookmark", "bookmark", title.strip()[:80], None))
+
+    updated_pages: list[PageLayout] = []
+    active_stack: list[tuple[int, str]] = []
+
+    for pg in ordered_pages:
+        h = pg.height or 1.0
+        new_blocks: list[TextBlock] = []
+        for blk in pg.blocks:
+            is_first_top = pg.page == 1 and (blk.bbox[1] / h) <= 0.35
+            cls = _classify_scientific_heading(blk, body_font_size=body_size, is_first_page_top=is_first_top)
+            if cls is not None:
+                level, kind = cls
+                title = re.sub(r"\s+", " ", blk.text).strip()
+                while active_stack and active_stack[-1][0] >= level:
+                    active_stack.pop()
+                active_stack.append((level, title))
+                raw_entries.append((pg.page, level, title, kind, "heading_font_cluster", title[:80], blk.block_id))
+                new_role = "title" if kind == "document_title" else "heading"
+                new_blocks.append(
+                    dataclasses.replace(
+                        blk,
+                        role=new_role,
+                        section_path=tuple(t for _, t in active_stack),
+                    )
+                )
+            else:
+                new_blocks.append(
+                    dataclasses.replace(blk, section_path=tuple(t for _, t in active_stack))
+                )
+        updated_pages.append(dataclasses.replace(pg, blocks=tuple(new_blocks)))
+
+    # Deduplicate bookmark vs heading collisions on same page & title
+    seen: set[tuple[int, str]] = set()
+    deduped: list[tuple[int, int, str, str, str, str, str | None]] = []
+    for item in sorted(raw_entries, key=lambda x: (x[0], x[4] != "heading_font_cluster", x[1])):
+        key = (item[0], normalize_text(item[2]))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+
+    entries: list[SectionEntry] = []
+    for i, (start_p, level, title, kind, source, anchor, blk_id) in enumerate(deduped):
+        end_p = max_page if max_page >= start_p else start_p
+        for j in range(i + 1, len(deduped)):
+            next_p, next_level = deduped[j][0], deduped[j][1]
+            if next_level <= level and next_p > start_p:
+                end_p = next_p - 1
+                break
+        entries.append(
+            SectionEntry(
+                title=title,
+                level=level,
+                start_page=start_p,
+                end_page=max(start_p, end_p),
+                kind=kind,
+                source=source,
+                anchor_text=anchor,
+                block_id=blk_id,
+            )
+        )
+
+    coverage = ScanCoverage(
+        total_pages=max(len(ordered_pages), max_page),
+        scanned_pages=scanned,
+        failed_pages=failed,
+        corrupted_blocks=corrupted_blocks,
+        ocr_pages_attempted=ocr_pages_attempted,
+    )
+    return SectionIndex(tuple(entries), coverage, body_font_size=body_size), tuple(updated_pages)
+
+
+# ---------------------------------------------------------------------------
+# Module 6: GriTS & Scientific Cross-Page Table Stitcher
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FeatureScore:
+    name: str
+    passed: bool
+    score: int
+    value: float | None
+    threshold: float | None
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "passed": self.passed,
+            "score": self.score,
+            "value": round(self.value, 4) if self.value is not None else None,
+            "threshold": self.threshold,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class ColumnMapping:
+    prev_col_index: int
+    next_col_index: int
+    prev_header: str
+    next_header: str
+    data_type: str
+    unit: str | None
+    x_iou: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prev_col_index": self.prev_col_index,
+            "next_col_index": self.next_col_index,
+            "prev_header": self.prev_header,
+            "next_header": self.next_header,
+            "data_type": self.data_type,
+            "unit": self.unit,
+            "x_iou": round(self.x_iou, 4),
+        }
+
+
+@dataclass(frozen=True)
+class InheritedBasis:
+    caption: str | None = None
+    caption_source_page: int | None = None
+    table_label: str | None = None
+    table_label_source_page: int | None = None
+    section_title: str | None = None
+    section_source_page: int | None = None
+    unit: str | None = None
+    unit_source_page: int | None = None
+    header_source_page: int | None = None
+    evidence_snippets: tuple[tuple[str, str], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "caption": self.caption,
+            "caption_source_page": self.caption_source_page,
+            "table_label": self.table_label,
+            "table_label_source_page": self.table_label_source_page,
+            "section_title": self.section_title,
+            "section_source_page": self.section_source_page,
+            "unit": self.unit,
+            "unit_source_page": self.unit_source_page,
+            "header_source_page": self.header_source_page,
+            "evidence_snippets": dict(self.evidence_snippets),
+        }
+
+
+@dataclass(frozen=True)
+class RowProvenance:
+    merged_row_index: int
+    source_page: int
+    physical_page_id: str
+    source_table_index: int
+    source_row_index: int
+    row_bbox: BBox
+    cell_boxes: tuple[BBox | None, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "merged_row_index": self.merged_row_index,
+            "source_page": self.source_page,
+            "physical_page_id": self.physical_page_id,
+            "source_table_index": self.source_table_index,
+            "source_row_index": self.source_row_index,
+            "row_bbox": [round(v, 2) for v in self.row_bbox],
+        }
+
+
+@dataclass(frozen=True)
+class PostCheckResult:
+    name: str
+    passed: bool
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "passed": self.passed, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class GriTSScore:
+    grits_top: float
+    grits_con: float
+    rows_a: int
+    cols_a: int
+    rows_b: int
+    cols_b: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "grits_top": round(self.grits_top, 4),
+            "grits_con": round(self.grits_con, 4),
+            "rows_a": self.rows_a,
+            "cols_a": self.cols_a,
+            "rows_b": self.rows_b,
+            "cols_b": self.cols_b,
+        }
+
+
+@dataclass(frozen=True)
+class PairStitchDecision:
+    prev_page: int
+    next_page: int
+    prev_table_index: int
+    next_table_index: int
+    prev_physical_page_id: str
+    next_physical_page_id: str
+    prev_bbox: BBox
+    next_bbox: BBox
+    feature_scores: tuple[FeatureScore, ...]
+    total_score: int
+    confidence: Literal["high", "low", "reject"]
+    hard_cutoffs: tuple[str, ...]
+    post_checks: tuple[PostCheckResult, ...]
+    post_checks_passed: bool
+    merged: bool
+    duplicate_header_rows_removed: int
+    column_map: tuple[ColumnMapping, ...]
+    inherited_basis: InheritedBasis | None
+    grits: GriTSScore | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prev_page": self.prev_page,
+            "next_page": self.next_page,
+            "prev_table_index": self.prev_table_index,
+            "next_table_index": self.next_table_index,
+            "prev_physical_page_id": self.prev_physical_page_id,
+            "next_physical_page_id": self.next_physical_page_id,
+            "prev_bbox": [round(v, 2) for v in self.prev_bbox],
+            "next_bbox": [round(v, 2) for v in self.next_bbox],
+            "feature_scores": [f.to_dict() for f in self.feature_scores],
+            "total_score": self.total_score,
+            "confidence": self.confidence,
+            "hard_cutoffs": list(self.hard_cutoffs),
+            "post_checks": [pc.to_dict() for pc in self.post_checks],
+            "post_checks_passed": self.post_checks_passed,
+            "merged": self.merged,
+            "duplicate_header_rows_removed": self.duplicate_header_rows_removed,
+            "column_map": [cm.to_dict() for cm in self.column_map],
+            "inherited_basis": self.inherited_basis.to_dict() if self.inherited_basis else None,
+            "grits": self.grits.to_dict() if self.grits else None,
+        }
+
+
+@dataclass(frozen=True)
+class StitchedTable:
+    table_id: str
+    source_pages: tuple[int, ...]
+    physical_anchors: tuple[tuple[int, str, int, BBox], ...]
+    snapshot: TableSnapshot
+    row_provenance: tuple[RowProvenance, ...]
+    column_map: tuple[ColumnMapping, ...]
+    inherited_basis: InheritedBasis
+    header_rows: tuple[tuple[str, ...], ...]
+    grits: GriTSScore
+    duplicate_header_rows_removed: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "table_id": self.table_id,
+            "source_pages": list(self.source_pages),
+            "physical_anchors": [
+                {
+                    "page": p,
+                    "physical_page_id": pid,
+                    "table_index": tidx,
+                    "bbox": [round(v, 2) for v in bbox],
+                }
+                for p, pid, tidx, bbox in self.physical_anchors
+            ],
+            "caption": self.inherited_basis.caption or self.snapshot.caption,
+            "header_rows": [list(r) for r in self.header_rows],
+            "rows": [list(r) for r in self.snapshot.cells[len(self.header_rows):]],
+            "spans": [s.to_dict() for s in self.snapshot.spans],
+            "merged_row_count": len(self.snapshot.cells),
+            "header_row_count": len(self.header_rows),
+            "column_count": len(self.snapshot.columns),
+            "duplicate_header_rows_removed": self.duplicate_header_rows_removed,
+            "post_checks_passed": True,
+            "column_map": [cm.to_dict() for cm in self.column_map],
+            "inherited_basis": self.inherited_basis.to_dict(),
+            "grits": self.grits.to_dict(),
+            "row_provenance": [rp.to_dict() for rp in self.row_provenance],
+        }
+
+
+@dataclass(frozen=True)
+class StitchResult:
+    decisions: tuple[PairStitchDecision, ...]
+    stitched_tables: tuple[StitchedTable, ...]
+    page_tables: Mapping[int, tuple[TableSnapshot, ...]]
+    low_confidence_candidates: tuple[PairStitchDecision, ...]
+    rejected_candidates: tuple[PairStitchDecision, ...]
+
+
+def _lcs_length(a: str, b: str) -> int:
+    if not a or not b:
+        return 0
+    if a == b:
+        return len(a)
+    a_s, b_s = a[:120], b[:120]
+    prev = [0] * (len(b_s) + 1)
+    for ch_a in a_s:
+        curr = [0] * (len(b_s) + 1)
+        for j, ch_b in enumerate(b_s, 1):
+            curr[j] = (prev[j - 1] + 1) if ch_a == ch_b else max(prev[j], curr[j - 1])
+        prev = curr
+    return prev[-1]
+
+
+def _cell_text_similarity(a: str, b: str) -> float:
+    na, nb = normalize_text(a), normalize_text(b)
+    if not na and not nb:
+        return 1.0
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return (2.0 * _lcs_length(na, nb)) / (len(na[:120]) + len(nb[:120]))
+
+
+def _align_1d_weighted(sim_matrix: Sequence[Sequence[float]]) -> tuple[float, list[tuple[int, int]]]:
+    m = len(sim_matrix)
+    n = len(sim_matrix[0]) if m else 0
+    if m == 0 or n == 0:
+        return 0.0, []
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        row_sim = sim_matrix[i - 1]
+        for j in range(1, n + 1):
+            dp[i][j] = max(dp[i - 1][j - 1] + row_sim[j - 1], dp[i - 1][j], dp[i][j - 1])
+    pairs: list[tuple[int, int]] = []
+    i, j = m, n
+    while i > 0 and j > 0:
+        if dp[i][j] == dp[i - 1][j]:
+            i -= 1
+        elif dp[i][j] == dp[i][j - 1]:
+            j -= 1
+        else:
+            pairs.append((i - 1, j - 1))
+            i -= 1
+            j -= 1
+    pairs.reverse()
+    return dp[m][n], pairs
+
+
+def compute_grits(
+    grid_a: Sequence[Sequence[str | None]],
+    grid_b: Sequence[Sequence[str | None]],
+) -> GriTSScore:
+    """Compute Factored 2D-LCS GriTS-Top and GriTS-Con between two 2D cell grids."""
+    rows_a = len(grid_a)
+    cols_a = max((len(r) for r in grid_a), default=0)
+    rows_b = len(grid_b)
+    cols_b = max((len(r) for r in grid_b), default=0)
+    total_a, total_b = rows_a * cols_a, rows_b * cols_b
+    if total_a == 0 and total_b == 0:
+        return GriTSScore(1.0, 1.0, 0, 0, 0, 0)
+    if total_a == 0 or total_b == 0:
+        return GriTSScore(0.0, 0.0, rows_a, cols_a, rows_b, cols_b)
+
+    norm_a = [[normalize_text((row[c] or "") if c < len(row) else "") for c in range(cols_a)] for row in grid_a]
+    norm_b = [[normalize_text((row[c] or "") if c < len(row) else "") for c in range(cols_b)] for row in grid_b]
+
+    if cols_a == cols_b:
+        col_pairs = [(c, c) for c in range(cols_a)]
+    else:
+        sample_rows = min(rows_a, rows_b, 8)
+        col_sim = [
+            [
+                sum(_cell_text_similarity(norm_a[r][ca], norm_b[r][cb]) for r in range(sample_rows)) / max(1, sample_rows)
+                for cb in range(cols_b)
+            ]
+            for ca in range(cols_a)
+        ]
+        _, col_pairs = _align_1d_weighted(col_sim)
+
+    row_top, row_con = [], []
+    for ra in range(rows_a):
+        tr, cr = [], []
+        for rb in range(rows_b):
+            t_sum = 0.0
+            c_sum = 0.0
+            for ca, cb in col_pairs:
+                va, vb = norm_a[ra][ca], norm_b[rb][cb]
+                t_sum += 1.0 if bool(va) == bool(vb) else 0.5
+                c_sum += _cell_text_similarity(va, vb)
+            tr.append(t_sum)
+            cr.append(c_sum)
+        row_top.append(tr)
+        row_con.append(cr)
+
+    top_best, _ = _align_1d_weighted(row_top)
+    con_best, _ = _align_1d_weighted(row_con)
+    denom = float(total_a + total_b)
+    return GriTSScore(
+        grits_top=max(0.0, min(1.0, (2.0 * top_best) / denom)),
+        grits_con=max(0.0, min(1.0, (2.0 * con_best) / denom)),
+        rows_a=rows_a,
+        cols_a=cols_a,
+        rows_b=rows_b,
+        cols_b=cols_b,
+    )
+
+
+def _cell_data_type(raw: str | None) -> str:
+    text = unicodedata.normalize("NFKC", (raw or "")).strip()
+    if not text or _DASH_EMPTY_RE.fullmatch(text):
+        return "empty"
+    if _PERCENT_CELL_RE.fullmatch(text):
+        return "percent"
+    if _MEAN_SD_RE.fullmatch(text):
+        return "mean_sd"
+    if _CI_RANGE_RE.fullmatch(text):
+        return "ci_range"
+    if _PVALUE_RE.fullmatch(text):
+        return "pvalue"
+    if parse_numeric_value(text) is not None:
+        return "numeric"
+    if _DATE_CELL_RE.fullmatch(text):
+        return "date"
+    return "text"
+
+
+def _row_looks_like_scientific_header(row: Sequence[str | None], row_idx: int) -> bool:
+    nonempty = [clean_cell(c) for c in row if clean_cell(c)]
+    if not nonempty:
+        return False
+    for cell in nonempty:
+        dt = _cell_data_type(cell)
+        if dt in ("numeric", "percent", "mean_sd", "ci_range", "pvalue"):
+            # Allow bare integer year like 2024 ONLY if short header token >= 1900
+            val = parse_numeric_value(cell)
+            if val is not None and val == int(val) and 1900 <= int(val) <= 2100:
+                continue
+            return False
+    if row_idx == 0:
+        return all(len(c) <= 48 for c in nonempty)
+    if row_idx <= 2:
+        # Sub-header row typically omits col 0 or repeats concise unit/metric labels
+        first_empty = not clean_cell(row[0] if row else "")
+        short_all = all(len(c) <= 32 for c in nonempty)
+        return short_all and (first_empty or len(nonempty) >= 2)
+    return False
+
+
+def _extract_header_and_data_rows(
+    snapshot: TableSnapshot,
+    eff_cols: tuple[int, ...],
+) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[str, ...], ...], tuple[int, ...]]:
+    projected = [tuple(clean_cell(row[c] if c < len(row) else "") for c in eff_cols) for row in snapshot.cells]
+    first_nonempty = 0
+    while first_nonempty < len(projected) and all(not c for c in projected[first_nonempty]):
+        first_nonempty += 1
+
+    if snapshot.header_row_count_hint is not None and snapshot.header_row_count_hint > 0:
+        header_end = min(len(projected), snapshot.header_row_count_hint)
+        if header_end > first_nonempty:
+            return (
+                tuple(projected[first_nonempty:header_end]),
+                tuple(projected[header_end:]),
+                tuple(range(header_end, len(projected))),
+            )
+
+    header_end = first_nonempty
+    for rel_idx in range(min(3, len(projected) - first_nonempty)):
+        abs_idx = first_nonempty + rel_idx
+        if _row_looks_like_scientific_header(projected[abs_idx], rel_idx):
+            header_end = abs_idx + 1
+        else:
+            break
+
+    if header_end > first_nonempty:
+        return (
+            tuple(projected[first_nonempty:header_end]),
+            tuple(projected[header_end:]),
+            tuple(range(header_end, len(projected))),
+        )
+    return (), tuple(projected), tuple(range(len(projected)))
+
+
+def _collapse_header_columns(header_rows: Sequence[Sequence[str]], num_cols: int) -> tuple[str, ...]:
+    if not header_rows:
+        return tuple("" for _ in range(num_cols))
+    expanded = [list(row[:num_cols]) + [""] * max(0, num_cols - len(row)) for row in header_rows]
+    if len(expanded) >= 2:
+        carry = ""
+        for c in range(1, num_cols):
+            if expanded[0][c]:
+                carry = expanded[0][c]
+            elif carry and expanded[1][c]:
+                expanded[0][c] = carry
+    collapsed: list[str] = []
+    for c in range(num_cols):
+        parts: list[str] = []
+        for r in range(len(expanded)):
+            val = expanded[r][c].strip()
+            if val and (not parts or normalize_text(val) != normalize_text(parts[-1])):
+                parts.append(val)
+        collapsed.append(" / ".join(parts))
+    return tuple(collapsed)
+
+
+def _header_unit_token(header: str) -> str | None:
+    m = _UNIT_IN_TEXT_RE.search(header)
+    if m:
+        return normalize_text(m.group(1))
+    norm = normalize_text(header)
+    if "%" in norm or "％" in norm:
+        return "%"
+    return None
+
+
+def _effective_column_indices(snapshot: TableSnapshot) -> tuple[int, ...]:
+    if snapshot.columns:
+        indices = tuple(
+            idx for idx, col in enumerate(snapshot.columns)
+            if (col[2] - col[0]) >= MIN_EFFECTIVE_COLUMN_WIDTH_PT
+            or any(idx < len(row) and clean_cell(row[idx]) for row in snapshot.cells)
+        )
+        if indices:
+            return indices
+        return tuple(range(len(snapshot.columns)))
+    max_cols = max((len(row) for row in snapshot.cells), default=0)
+    return tuple(range(max_cols))
+
+
+def _column_interval_norm(snapshot: TableSnapshot, col_idx: int) -> tuple[float, float] | None:
+    if snapshot.page_width <= 0:
+        return None
+    width = snapshot.page_width
+    if col_idx < len(snapshot.columns):
+        col = snapshot.columns[col_idx]
+        x0, x1 = float(col[0]), float(col[2])
+        if x1 <= x0:
+            return None
+        if col_idx + 1 < len(snapshot.columns):
+            next_x0 = float(snapshot.columns[col_idx + 1][0])
+            if x0 < next_x0 < x1:
+                x1 = next_x0
+        elif snapshot.cell_boxes:
+            unmerged = [
+                row[col_idx]
+                for row in snapshot.cell_boxes
+                if col_idx < len(row) and row[col_idx] is not None
+            ]
+            if unmerged:
+                x0 = max(x0, min(b[0] for b in unmerged))
+        return (x0 / width, x1 / width)
+    if snapshot.cell_boxes:
+        boxes = [
+            row[col_idx]
+            for row in snapshot.cell_boxes
+            if col_idx < len(row) and row[col_idx] is not None and row[col_idx][2] > row[col_idx][0]
+        ]
+        if boxes:
+            xs0 = sorted(float(b[0]) for b in boxes)
+            xs1 = sorted(float(b[2]) for b in boxes)
+            mid = len(xs0) // 2
+            if xs1[mid] > xs0[mid]:
+                return (xs0[mid] / width, xs1[mid] / width)
+    return None
+
+
+def _infer_column_data_types(data_rows: Sequence[Sequence[str]], num_cols: int) -> tuple[str, ...]:
+    types: list[str] = []
+    for c in range(num_cols):
+        counts: Counter[str] = Counter()
+        for row in data_rows:
+            if c < len(row):
+                dt = _cell_data_type(row[c])
+                if dt != "empty":
+                    counts[dt] += 1
+        types.append(counts.most_common(1)[0][0] if counts else "empty")
+    return tuple(types)
+
+
+def _extract_numeric_multiset(rows: Sequence[Sequence[str]]) -> Counter[Decimal]:
+    counts: Counter[Decimal] = Counter()
+    for row in rows:
+        for cell in row:
+            val = parse_numeric_value(cell)
+            if val is not None:
+                counts[val] += 1
+    return counts
+
+
+def _row_bbox_from_snapshot(snapshot: TableSnapshot, row_idx: int) -> BBox | None:
+    if row_idx < len(snapshot.cell_boxes):
+        boxes = [b for b in snapshot.cell_boxes[row_idx] if b is not None]
+        if boxes:
+            return (
+                min(b[0] for b in boxes),
+                min(b[1] for b in boxes),
+                max(b[2] for b in boxes),
+                max(b[3] for b in boxes),
+            )
+    return None
+
+
+def _bbox_within_page(bbox: BBox, page_width: float, page_height: float) -> bool:
+    if page_width <= 0 or page_height <= 0:
+        return False
+    tol = 3.0
+    return (
+        bbox[2] > bbox[0]
+        and bbox[3] > bbox[1]
+        and bbox[0] >= -tol
+        and bbox[1] >= -tol
+        and bbox[2] <= page_width + tol
+        and bbox[3] <= page_height + tol
+    )
+
+
+def _extract_table_context(snapshot: TableSnapshot, sections: SectionIndex) -> dict[str, Any]:
+    local_text = "\n".join(ln.strip() for ln in (snapshot.section_text or "").splitlines() if ln.strip())
+    above_text = "\n".join(ln.strip() for ln in (snapshot.text_above or "").splitlines() if ln.strip())
+    caption = snapshot.caption.strip()
+    table_label = snapshot.table_label
+
+    if not caption:
+        for line in reversed(local_text.splitlines()):
+            if _CAPTION_RE.match(line) or _CONTINUATION_MARKER_RE.search(line):
+                caption = line
+                break
+    if not table_label:
+        for src in (caption, local_text):
+            m = _TABLE_LABEL_RE.search(src)
+            if m:
+                table_label = normalize_text(m.group(1) or m.group(2))
+                break
+
+    has_cont_marker = bool(_CONTINUATION_MARKER_RE.search(caption) or _CONTINUATION_MARKER_RE.search(local_text))
+    if not has_cont_marker and snapshot.table_index == 0:
+        has_cont_marker = bool(_CONTINUATION_MARKER_RE.search(above_text))
+
+    unit_hint = snapshot.unit_hint
+    if not unit_hint:
+        um = _UNIT_IN_TEXT_RE.search(caption) or _UNIT_IN_TEXT_RE.search(local_text)
+        if um:
+            unit_hint = um.group(1)
+
+    page_entries = sections.entries_for_page(snapshot.page)
+    sec_entry = sections.section_for_page(snapshot.page)
+
+    # Detect distinct new caption title without continuation marker
+    stripped_caption = normalize_text(_CONTINUATION_MARKER_RE.sub("", caption))
+    return {
+        "caption": caption,
+        "stripped_caption": stripped_caption,
+        "table_label": table_label,
+        "has_continuation_marker": has_cont_marker,
+        "unit_hint": unit_hint,
+        "page_entries": page_entries,
+        "section_entry": sec_entry,
+        "local_text": local_text,
+    }
+
+
+def _compatible_col_types(dt_a: str, dt_b: str) -> bool:
+    if dt_a == dt_b:
+        return True
+    if "empty" in (dt_a, dt_b):
+        return True
+    numeric_family = {"numeric", "percent", "mean_sd", "ci_range", "pvalue"}
+    return dt_a in numeric_family and dt_b in numeric_family and (
+        {dt_a, dt_b} <= {"numeric", "mean_sd"} or {dt_a, dt_b} <= {"numeric", "pvalue"}
+    )
+
+
+class ScientificTableStitcher:
+    """Domain-agnostic cross-page table stitcher with 8 features, hard cutoffs, and 5 post-checks."""
+
+    def stitch(
+        self,
+        pages: Mapping[int, tuple[TableSnapshot, ...]],
+        sections: SectionIndex,
+    ) -> StitchResult:
+        sorted_pages = sorted(p for p in pages if isinstance(p, int) and p >= 1)
+        failed_pages = set(sections.coverage.failed_pages)
+
+        decisions: list[PairStitchDecision] = []
+        stitched_tables: list[StitchedTable] = []
+        active_chains: dict[int, dict[str, Any]] = {}
+        absorbed_first_pages: set[int] = set()
+        root_override_last: dict[int, TableSnapshot] = {}
+
+        for idx in range(len(sorted_pages) - 1):
+            prev_page, next_page = sorted_pages[idx], sorted_pages[idx + 1]
+            prev_tables, next_tables = pages.get(prev_page, ()), pages.get(next_page, ())
+            if not prev_tables or not next_tables:
+                continue
+            prev_snap, next_snap = prev_tables[-1], next_tables[0]
+            inherited_chain = active_chains.get(prev_page) if len(prev_tables) == 1 else None
+
+            decision, payload = self._evaluate_pair(
+                prev_snap,
+                next_snap,
+                sections,
+                failed_pages=failed_pages,
+                inherited_chain=inherited_chain,
+                expected_prev_page=prev_page,
+                expected_next_page=next_page,
+            )
+            decisions.append(decision)
+
+            if decision.merged and payload is not None:
+                if inherited_chain is not None:
+                    chain = inherited_chain
+                    chain["source_pages"].append(next_page)
+                    chain["physical_anchors"].append(
+                        (next_snap.page, next_snap.physical_page_id, next_snap.table_index, next_snap.bbox)
+                    )
+                    chain["fragments"].append(next_snap)
+                    chain["merged_cells"].extend(payload["next_kept_rows"])
+                    chain["merged_cell_boxes"].extend(payload["next_kept_boxes"])
+                    base_idx = len(chain["row_provenance"])
+                    for off, rp in enumerate(payload["next_row_provenance"]):
+                        chain["row_provenance"].append(dataclasses.replace(rp, merged_row_index=base_idx + off))
+                    chain["column_map"] = decision.column_map
+                    chain["inherited_basis"] = decision.inherited_basis
+                    chain["decisions"].append(decision)
+                    active_chains[next_page] = chain
+                else:
+                    chain = {
+                        "root_page": prev_page,
+                        "root_table_index": prev_snap.table_index,
+                        "root_snapshot": prev_snap,
+                        "source_pages": [prev_page, next_page],
+                        "physical_anchors": [
+                            (prev_snap.page, prev_snap.physical_page_id, prev_snap.table_index, prev_snap.bbox),
+                            (next_snap.page, next_snap.physical_page_id, next_snap.table_index, next_snap.bbox),
+                        ],
+                        "fragments": [prev_snap, next_snap],
+                        "header_rows": payload["effective_header_rows"],
+                        "eff_cols": payload["eff_cols"],
+                        "merged_cells": list(payload["merged_cells"]),
+                        "merged_cell_boxes": list(payload["merged_cell_boxes"]),
+                        "row_provenance": list(payload["row_provenance"]),
+                        "column_map": decision.column_map,
+                        "inherited_basis": decision.inherited_basis,
+                        "decisions": [decision],
+                    }
+                    active_chains[next_page] = chain
+                absorbed_first_pages.add(next_page)
+
+        seen_roots: set[tuple[int, int]] = set()
+        for chain in active_chains.values():
+            root_key = (chain["root_page"], chain["root_table_index"])
+            if root_key in seen_roots:
+                continue
+            seen_roots.add(root_key)
+            root_snap: TableSnapshot = chain["root_snapshot"]
+            merged_cells = tuple(tuple(r) for r in chain["merged_cells"])
+            merged_boxes = tuple(tuple(b) for b in chain["merged_cell_boxes"])
+            eff_cols: tuple[int, ...] = chain["eff_cols"]
+            merged_cols = tuple(root_snap.columns[c] for c in eff_cols if c < len(root_snap.columns))
+            ib: InheritedBasis = chain["inherited_basis"]
+            merged_snapshot = TableSnapshot(
+                page=root_snap.page,
+                physical_page_id=root_snap.physical_page_id,
+                bbox=root_snap.bbox,
+                columns=merged_cols or root_snap.columns,
+                cells=merged_cells,
+                cell_boxes=merged_boxes,
+                page_width=root_snap.page_width,
+                page_height=root_snap.page_height,
+                text_above=root_snap.text_above,
+                section_text=root_snap.section_text,
+                table_index=root_snap.table_index,
+                caption=ib.caption or root_snap.caption,
+                table_label=ib.table_label or root_snap.table_label,
+                unit_hint=ib.unit or root_snap.unit_hint,
+                extraction_method=root_snap.extraction_method,
+                header_row_count_hint=len(chain["header_rows"]),
+                spans=root_snap.spans,
+                row_source_pages=tuple(
+                    (rp.source_page, rp.physical_page_id, rp.source_table_index, rp.source_row_index, rp.row_bbox)
+                    for rp in chain["row_provenance"]
+                ),
+                col_source_indices=eff_cols,
+            )
+            root_override_last[chain["root_page"]] = merged_snapshot
+            removed_dup = sum(d.duplicate_header_rows_removed for d in chain["decisions"])
+            table_id = f"stitch_p{chain['source_pages'][0]}_to_p{chain['source_pages'][-1]}_t{chain['root_table_index']}"
+            stitched_tables.append(
+                StitchedTable(
+                    table_id=table_id,
+                    source_pages=tuple(chain["source_pages"]),
+                    physical_anchors=tuple(chain["physical_anchors"]),
+                    snapshot=merged_snapshot,
+                    row_provenance=tuple(chain["row_provenance"]),
+                    column_map=chain["column_map"],
+                    inherited_basis=ib,
+                    header_rows=tuple(chain["header_rows"]),
+                    grits=compute_grits(merged_cells, root_snap.cells),
+                    duplicate_header_rows_removed=removed_dup,
+                )
+            )
+
+        out_pages: dict[int, tuple[TableSnapshot, ...]] = {}
+        for page_num in sorted_pages:
+            orig = list(pages.get(page_num, ()))
+            if page_num in absorbed_first_pages and orig:
+                orig = orig[1:]
+            if page_num in root_override_last and orig:
+                orig[-1] = root_override_last[page_num]
+            out_pages[page_num] = tuple(orig)
+
+        low_conf = tuple(d for d in decisions if d.confidence == "low")
+        rejected = tuple(d for d in decisions if d.confidence == "reject" or (not d.merged and d.confidence == "high"))
+        return StitchResult(tuple(decisions), tuple(stitched_tables), out_pages, low_conf, rejected)
+
+    def _evaluate_pair(
+        self,
+        prev_snap: TableSnapshot,
+        next_snap: TableSnapshot,
+        sections: SectionIndex,
+        *,
+        failed_pages: set[int],
+        inherited_chain: dict[str, Any] | None,
+        expected_prev_page: int,
+        expected_next_page: int,
+    ) -> tuple[PairStitchDecision, dict[str, Any] | None]:
+        hard_cutoffs: list[str] = []
+
+        if prev_snap.page != expected_prev_page or next_snap.page != expected_next_page:
+            hard_cutoffs.append("unverified_skipped_page:page_key_mismatch")
+        if next_snap.page - prev_snap.page != 1:
+            hard_cutoffs.append(f"unverified_skipped_page:gap_{prev_snap.page}_to_{next_snap.page}")
+        if prev_snap.page in failed_pages or next_snap.page in failed_pages:
+            hard_cutoffs.append("unverified_skipped_page:failed_page")
+        if not prev_snap.physical_page_id or not next_snap.physical_page_id:
+            hard_cutoffs.append("unverified_skipped_page:missing_physical_page_id")
+        elif prev_snap.physical_page_id == next_snap.physical_page_id:
+            hard_cutoffs.append("unverified_skipped_page:duplicate_physical_page_id")
+
+        prev_eff = _effective_column_indices(prev_snap)
+        next_eff = _effective_column_indices(next_snap)
+        prev_eff_set, next_eff_set = set(prev_eff), set(next_eff)
+        if any(c not in prev_eff_set and clean_cell(val) for row in prev_snap.cells for c, val in enumerate(row)) or any(
+            c not in next_eff_set and clean_cell(val) for row in next_snap.cells for c, val in enumerate(row)
+        ):
+            hard_cutoffs.append("irreversible_column_mapping:unmapped_nonempty_cells")
+
+        n_prev, n_next = len(prev_eff), len(next_eff)
+        dims_valid = (
+            prev_snap.page_width > 0 and prev_snap.page_height > 0
+            and next_snap.page_width > 0 and next_snap.page_height > 0
+        )
+        if not dims_valid:
+            hard_cutoffs.append("unverifiable_page_dimensions")
+            prev_bottom_norm, next_top_norm = 0.0, 1.0
+        else:
+            prev_bottom_norm = prev_snap.bbox[3] / prev_snap.page_height
+            next_top_norm = next_snap.bbox[1] / next_snap.page_height
+
+        # F1 & F2: Page edge geometry
+        f1_pass = dims_valid and prev_bottom_norm >= PREV_BOTTOM_Y_MIN
+        f1 = FeatureScore("prev_bottom_near_end", f1_pass, 1 if f1_pass else 0, prev_bottom_norm if dims_valid else None, PREV_BOTTOM_Y_MIN, f"prev_bottom_y={prev_bottom_norm:.4f}")
+        f2_pass = dims_valid and next_top_norm <= NEXT_TOP_Y_MAX
+        f2 = FeatureScore("next_top_near_start", f2_pass, 1 if f2_pass else 0, next_top_norm if dims_valid else None, NEXT_TOP_Y_MAX, f"next_top_y={next_top_norm:.4f}")
+
+        # F4: Grid column bijection
+        f4_pass = n_prev == n_next and n_prev >= 1
+        if not f4_pass:
+            hard_cutoffs.append(f"irreversible_column_mapping:col_count_{n_prev}_vs_{n_next}")
+        f4 = FeatureScore("grid_structure", f4_pass, 1 if f4_pass else 0, float(n_prev) if f4_pass else 0.0, 1.0, f"effective_cols prev={n_prev} next={n_next}")
+
+        # F3: Column x alignment (IoU or high containment under monotone disjoint column order)
+        col_ious: list[float] = []
+        col_align_scores: list[float] = []
+        order_monotone = True
+        col_geom_valid = True
+        if f4_pass and dims_valid:
+            p_ivs = [_column_interval_norm(prev_snap, c) for c in prev_eff]
+            n_ivs = [_column_interval_norm(next_snap, c) for c in next_eff]
+            if any(iv is None for iv in p_ivs) or any(iv is None for iv in n_ivs):
+                col_geom_valid = False
+                hard_cutoffs.append("irreversible_column_mapping:missing_column_geometry")
+                min_align = 0.0
+            else:
+                p_list = [iv for iv in p_ivs if iv is not None]
+                n_list = [iv for iv in n_ivs if iv is not None]
+                pc = [(iv[0] + iv[1]) / 2.0 for iv in p_list]
+                nc = [(iv[0] + iv[1]) / 2.0 for iv in n_list]
+                if any(pc[i] >= pc[i + 1] for i in range(len(pc) - 1)) or any(nc[i] >= nc[i + 1] for i in range(len(nc) - 1)):
+                    order_monotone = False
+                    hard_cutoffs.append("irreversible_column_mapping:non_monotone_column_order")
+                for piv, niv in zip(p_list, n_list, strict=True):
+                    iou = interval_iou(piv, niv)
+                    cont = interval_containment(piv, niv)
+                    col_ious.append(iou)
+                    col_align_scores.append(iou if iou >= COLUMN_X_IOU_MIN else (iou if cont < COLUMN_X_CONTAINMENT_MIN else cont))
+                min_iou = min(col_ious) if col_ious else 0.0
+                min_align = min(
+                    1.0 if (iou >= COLUMN_X_IOU_MIN or interval_containment(piv, niv) >= COLUMN_X_CONTAINMENT_MIN) else iou
+                    for iou, piv, niv in zip(col_ious, p_list, n_list, strict=True)
+                )
+        else:
+            col_geom_valid = False
+            min_iou = 0.0
+            min_align = 0.0
+
+        f3_pass = dims_valid and f4_pass and col_geom_valid and order_monotone and min_align >= COLUMN_X_IOU_MIN
+        f3 = FeatureScore("column_x_alignment", f3_pass, 1 if f3_pass else 0, min_iou, COLUMN_X_IOU_MIN, f"min_x_iou={min_iou:.4f}")
+
+        # Headers & Contexts
+        prev_headers_raw, prev_data_rows, prev_data_indices = _extract_header_and_data_rows(prev_snap, prev_eff)
+        next_headers_raw, next_data_rows, next_data_indices = _extract_header_and_data_rows(next_snap, next_eff)
+
+        prev_had_own_header = bool(prev_headers_raw)
+        effective_prev_headers = prev_headers_raw
+        if not effective_prev_headers and inherited_chain is not None and len(inherited_chain["eff_cols"]) == n_prev:
+            effective_prev_headers = tuple(inherited_chain["header_rows"])
+
+        prev_col_headers = _collapse_header_columns(effective_prev_headers, n_prev)
+        next_col_headers = _collapse_header_columns(next_headers_raw, n_next)
+
+        prev_ctx = _extract_table_context(prev_snap, sections)
+        next_ctx = _extract_table_context(next_snap, sections)
+        root_basis: InheritedBasis | None = inherited_chain["inherited_basis"] if inherited_chain else None
+
+        # Hard cutoff: intervening prose text separating tables
+        if prev_snap.body_text_below:
+            hard_cutoffs.append("intervening_prose_below_prev_table")
+        if next_snap.body_text_above:
+            hard_cutoffs.append("intervening_prose_above_next_table")
+
+        # Hard cutoff: distinct table number / new explicit caption without continuation match
+        prev_lbl = prev_ctx["table_label"] or (root_basis.table_label if root_basis else None)
+        next_lbl = next_ctx["table_label"]
+        if next_lbl and prev_lbl and next_lbl != prev_lbl:
+            hard_cutoffs.append(f"new_note_or_table:label_{prev_lbl}_vs_{next_lbl}")
+        elif next_lbl and not prev_lbl and not next_ctx["has_continuation_marker"]:
+            hard_cutoffs.append(f"new_note_or_table:novel_label_{next_lbl}")
+        elif next_ctx["stripped_caption"] and not next_ctx["has_continuation_marker"]:
+            prev_stripped = prev_ctx["stripped_caption"] or normalize_text(_CONTINUATION_MARKER_RE.sub("", root_basis.caption or "")) if root_basis else prev_ctx["stripped_caption"]
+            if not prev_stripped or next_ctx["stripped_caption"] != prev_stripped:
+                hard_cutoffs.append("new_note_or_table:novel_caption")
+
+        # Hard cutoff: new section heading starting on next_page above next_snap
+        next_above_norm = normalize_text(next_snap.section_text or next_snap.text_above or "")
+        for entry in next_ctx["page_entries"]:
+            if entry.start_page == next_snap.page and entry.source == "heading_font_cluster":
+                if next_above_norm and normalize_text(entry.title) in next_above_norm:
+                    hard_cutoffs.append(f"new_note_or_table:section_{normalize_text(entry.title)[:24]}")
+                    break
+
+        # Hard cutoff: table-level or column-level unit conflict
+        prev_unit = prev_ctx["unit_hint"] or (root_basis.unit if root_basis else None)
+        next_unit = next_ctx["unit_hint"]
+        if prev_unit and next_unit and normalize_text(prev_unit) != normalize_text(next_unit):
+            hard_cutoffs.append(f"period_or_unit_conflict:{prev_unit}_vs_{next_unit}")
+
+        prev_col_units = tuple(_header_unit_token(h) for h in prev_col_headers)
+        next_col_units = tuple(_header_unit_token(h) for h in next_col_headers)
+        if f4_pass and effective_prev_headers and next_headers_raw:
+            for i in range(n_prev):
+                pu, nu = prev_col_units[i], next_col_units[i]
+                if pu and nu and pu != nu:
+                    hard_cutoffs.append(f"period_or_unit_conflict:col{i}_{pu}_vs_{nu}")
+                ph, nh = normalize_text(prev_col_headers[i]), normalize_text(next_col_headers[i])
+                if ph and nh and ph != nh and _cell_text_similarity(ph, nh) < 0.45:
+                    hard_cutoffs.append(f"key_column_semantic_conflict:col{i}_{ph[:16]}_vs_{nh[:16]}")
+
+        # F5: Header semantics (repeated headers match OR valid continuation without repeated header)
+        has_prev_h, has_next_h = bool(effective_prev_headers), bool(next_headers_raw)
+        no_col_conflict = not any(
+            c.startswith(("key_column_semantic_conflict", "period_or_unit_conflict")) for c in hard_cutoffs
+        )
+        no_table_break = not any(
+            c.startswith(("new_note_or_table", "intervening_prose")) for c in hard_cutoffs
+        )
+        same_section = any(e.start_page <= prev_snap.page and e.end_page >= next_snap.page for e in prev_ctx["page_entries"]) or not prev_ctx["page_entries"]
+
+        if f4_pass and has_prev_h and has_next_h:
+            # Support full header match or leaf-row match when multi-row header only repeats last row
+            p_set = {normalize_text(h) for h in prev_col_headers if normalize_text(h)}
+            n_set = {normalize_text(h) for h in next_col_headers if normalize_text(h)}
+            leaf_p = {normalize_text(c) for c in effective_prev_headers[-1] if normalize_text(c)}
+            leaf_n = {normalize_text(c) for c in next_headers_raw[-1] if normalize_text(c)}
+            jacc_full = (len(p_set & n_set) / len(p_set | n_set)) if (p_set | n_set) else 0.0
+            jacc_leaf = (len(leaf_p & leaf_n) / len(leaf_p | leaf_n)) if (leaf_p | leaf_n) else 0.0
+            header_jacc = max(jacc_full, jacc_leaf)
+            f5_pass = header_jacc >= HEADER_JACCARD_MIN and no_col_conflict
+            f5_detail = f"header_jaccard={header_jacc:.4f}"
+        elif f4_pass and has_prev_h and not has_next_h:
+            has_anchor = bool(prev_lbl or prev_ctx["caption"] or any(normalize_text(h) for h in prev_col_headers))
+            f5_pass = has_anchor and no_table_break and (next_ctx["has_continuation_marker"] or same_section)
+            header_jacc = 1.0 if f5_pass else 0.0
+            f5_detail = "inherited_header_headerless_continuation" if f5_pass else "missing_continuation_anchor"
+        else:
+            f5_pass = False
+            header_jacc = 0.0
+            f5_detail = "no_inheritable_header"
+        f5 = FeatureScore("header_semantics", f5_pass, 1 if f5_pass else 0, header_jacc, HEADER_JACCARD_MIN, f5_detail)
+
+        # F6: Column basis signature (data types & units)
+        prev_dtypes = _infer_column_data_types(prev_data_rows, n_prev)
+        next_dtypes = _infer_column_data_types(next_data_rows, n_next)
+        col_sig_rate = 0.0
+        if f4_pass and n_prev > 0:
+            can_inherit = (not has_next_h) and f5_pass
+            matched = 0
+            for i in range(n_prev):
+                dt_ok = _compatible_col_types(prev_dtypes[i], next_dtypes[i])
+                if prev_dtypes[i] != "empty" and next_dtypes[i] != "empty":
+                    dt_ok = _compatible_col_types(prev_dtypes[i], next_dtypes[i])
+                unit_ok = (prev_col_units[i] == next_col_units[i]) or can_inherit or (prev_col_units[i] is None and next_col_units[i] is None)
+                if dt_ok and unit_ok:
+                    matched += 1
+            col_sig_rate = matched / n_prev
+        f6_pass = f4_pass and no_col_conflict and col_sig_rate >= COLUMN_SIGNATURE_MATCH_MIN
+        f6 = FeatureScore("column_basis_signature", f6_pass, 1 if f6_pass else 0, col_sig_rate, COLUMN_SIGNATURE_MATCH_MIN, f"col_sig_rate={col_sig_rate:.4f}")
+
+        # F7: Section & logical table provenance
+        has_logical_anchor = bool(
+            prev_lbl or prev_ctx["caption"] or prev_ctx["section_entry"] is not None
+            or (inherited_chain is not None)
+        )
+        f7_pass = has_logical_anchor and (same_section or next_ctx["has_continuation_marker"]) and no_table_break
+        f7 = FeatureScore("section_provenance", f7_pass, 1 if f7_pass else 0, 1.0 if f7_pass else 0.0, 1.0, f"same_section={same_section}, anchor={has_logical_anchor}")
+
+        # F8: Continuation row evidence (explicit marker OR first 3 non-empty data rows match prev types)
+        row_match_rate: float | None = None
+        if next_ctx["has_continuation_marker"] and no_table_break:
+            f8_pass = True
+            row_match_rate = 1.0
+            f8_detail = "explicit_continuation_marker"
+        elif f4_pass and prev_data_rows and next_data_rows:
+            sample_next = [r for r in next_data_rows if any(_cell_data_type(c) != "empty" for c in r)][:3]
+            if not sample_next:
+                f8_pass, row_match_rate, f8_detail = False, 0.0, "no_nonempty_continuation_rows"
+            else:
+                prev_type_sets = [set() for _ in range(n_prev)]
+                for row in prev_data_rows[-8:]:
+                    for c in range(n_prev):
+                        dt = _cell_data_type(row[c])
+                        if dt != "empty":
+                            prev_type_sets[c].add(dt)
+                matches, total_cells = 0, 0
+                for row in sample_next:
+                    for c in range(n_prev):
+                        dt = _cell_data_type(row[c])
+                        if dt == "empty":
+                            continue
+                        total_cells += 1
+                        if any(_compatible_col_types(dt, pt) for pt in prev_type_sets[c]):
+                            matches += 1
+                row_match_rate = (matches / total_cells) if total_cells > 0 else 0.0
+                f8_pass = total_cells > 0 and row_match_rate >= CONTINUATION_ROW_MATCH_MIN
+                f8_detail = f"nonempty_row_type_match={row_match_rate:.4f}"
+        else:
+            f8_pass, row_match_rate, f8_detail = False, 0.0, "no_continuation_evidence"
+        f8 = FeatureScore("continuation_row_evidence", f8_pass, 1 if f8_pass else 0, row_match_rate, CONTINUATION_ROW_MATCH_MIN, f8_detail)
+
+        feature_scores = (f1, f2, f3, f4, f5, f6, f7, f8)
+        total_score = sum(f.score for f in feature_scores)
+        unique_cutoffs = tuple(dict.fromkeys(hard_cutoffs))
+
+        if unique_cutoffs:
+            confidence: Literal["high", "low", "reject"] = "reject"
+        elif total_score == HIGH_CONFIDENCE_SCORE:
+            confidence = "high"
+        elif total_score >= LOW_CONFIDENCE_MIN_SCORE:
+            confidence = "low"
+        else:
+            confidence = "reject"
+
+        col_map: tuple[ColumnMapping, ...] = ()
+        if f4_pass:
+            col_map = tuple(
+                ColumnMapping(
+                    prev_col_index=prev_eff[i],
+                    next_col_index=next_eff[i],
+                    prev_header=prev_col_headers[i],
+                    next_header=next_col_headers[i] if has_next_h else prev_col_headers[i],
+                    data_type=prev_dtypes[i] if prev_dtypes[i] != "empty" else next_dtypes[i],
+                    unit=prev_col_units[i] or next_col_units[i] or prev_unit,
+                    x_iou=col_ious[i] if i < len(col_ious) else 0.0,
+                )
+                for i in range(n_prev)
+            )
+
+        inherited_basis = self._build_inherited_basis(
+            prev_snap, next_snap, prev_ctx, next_ctx,
+            root_basis=root_basis, prev_had_own_header=prev_had_own_header,
+        )
+
+        post_checks: tuple[PostCheckResult, ...] = ()
+        post_checks_passed = False
+        merged = False
+        dup_removed = 0
+        payload: dict[str, Any] | None = None
+        grits: GriTSScore | None = None
+
+        if confidence == "high" and not unique_cutoffs:
+            post_checks, post_checks_passed, dup_removed, payload = self._run_post_checks(
+                prev_snap=prev_snap,
+                next_snap=next_snap,
+                prev_eff=prev_eff,
+                next_eff=next_eff,
+                effective_prev_headers=effective_prev_headers,
+                next_headers_raw=next_headers_raw,
+                next_data_rows=next_data_rows,
+                next_data_indices=next_data_indices,
+                column_map=col_map,
+                inherited_basis=inherited_basis,
+                next_ctx=next_ctx,
+            )
+            if post_checks_passed:
+                merged = True
+                grits = compute_grits(payload["merged_cells"], prev_snap.cells)
+
+        decision = PairStitchDecision(
+            prev_page=prev_snap.page,
+            next_page=next_snap.page,
+            prev_table_index=prev_snap.table_index,
+            next_table_index=next_snap.table_index,
+            prev_physical_page_id=prev_snap.physical_page_id,
+            next_physical_page_id=next_snap.physical_page_id,
+            prev_bbox=prev_snap.bbox,
+            next_bbox=next_snap.bbox,
+            feature_scores=feature_scores,
+            total_score=total_score,
+            confidence=confidence,
+            hard_cutoffs=unique_cutoffs,
+            post_checks=post_checks,
+            post_checks_passed=post_checks_passed,
+            merged=merged,
+            duplicate_header_rows_removed=dup_removed,
+            column_map=col_map,
+            inherited_basis=inherited_basis,
+            grits=grits,
+        )
+        return decision, payload if merged else None
+
+    @staticmethod
+    def _build_inherited_basis(
+        prev_snap: TableSnapshot,
+        next_snap: TableSnapshot,
+        prev_ctx: dict[str, Any],
+        next_ctx: dict[str, Any],
+        *,
+        root_basis: InheritedBasis | None,
+        prev_had_own_header: bool,
+    ) -> InheritedBasis:
+        root_snippets = dict(root_basis.evidence_snippets) if root_basis else {}
+        snippets: list[tuple[str, str]] = []
+
+        if root_basis and root_basis.caption:
+            caption, cap_page = root_basis.caption, root_basis.caption_source_page
+            snippets.append(("caption", root_snippets.get("caption", caption)))
+        elif prev_ctx["caption"]:
+            caption, cap_page = prev_ctx["caption"], prev_snap.page
+            snippets.append(("caption", caption))
+        elif next_ctx["caption"]:
+            caption, cap_page = next_ctx["caption"], next_snap.page
+            snippets.append(("caption", caption))
+        else:
+            caption, cap_page = None, None
+
+        if root_basis and root_basis.table_label:
+            tbl_lbl, lbl_page = root_basis.table_label, root_basis.table_label_source_page
+            snippets.append(("table_label", root_snippets.get("table_label", tbl_lbl)))
+        elif prev_ctx["table_label"]:
+            tbl_lbl, lbl_page = prev_ctx["table_label"], prev_snap.page
+            snippets.append(("table_label", tbl_lbl))
+        else:
+            tbl_lbl, lbl_page = None, None
+
+        sec_entry: SectionEntry | None = prev_ctx["section_entry"]
+        if root_basis and root_basis.section_title:
+            sec_title, sec_page = root_basis.section_title, root_basis.section_source_page
+            snippets.append(("section", root_snippets.get("section", sec_title)))
+        elif sec_entry is not None:
+            sec_title, sec_page = sec_entry.title, sec_entry.start_page
+            snippets.append(("section", sec_entry.anchor_text or sec_entry.title))
+        else:
+            sec_title, sec_page = None, None
+
+        if root_basis and root_basis.unit:
+            unit, unit_page = root_basis.unit, root_basis.unit_source_page
+            snippets.append(("unit", root_snippets.get("unit", unit)))
+        elif prev_ctx["unit_hint"]:
+            unit, unit_page = prev_ctx["unit_hint"], prev_snap.page
+            snippets.append(("unit", prev_ctx["unit_hint"]))
+        else:
+            unit, unit_page = None, None
+
+        hdr_page = root_basis.header_source_page if (root_basis and root_basis.header_source_page) else (prev_snap.page if prev_had_own_header else None)
+        return InheritedBasis(
+            caption=caption,
+            caption_source_page=cap_page,
+            table_label=tbl_lbl,
+            table_label_source_page=lbl_page,
+            section_title=sec_title,
+            section_source_page=sec_page,
+            unit=unit,
+            unit_source_page=unit_page,
+            header_source_page=hdr_page,
+            evidence_snippets=tuple(snippets),
+        )
+
+    @staticmethod
+    def _run_post_checks(
+        *,
+        prev_snap: TableSnapshot,
+        next_snap: TableSnapshot,
+        prev_eff: tuple[int, ...],
+        next_eff: tuple[int, ...],
+        effective_prev_headers: tuple[tuple[str, ...], ...],
+        next_headers_raw: tuple[tuple[str, ...], ...],
+        next_data_rows: tuple[tuple[str, ...], ...],
+        next_data_indices: tuple[int, ...],
+        column_map: tuple[ColumnMapping, ...],
+        inherited_basis: InheritedBasis,
+        next_ctx: dict[str, Any],
+    ) -> tuple[tuple[PostCheckResult, ...], bool, int, dict[str, Any]]:
+        # PC2: Provable duplicate header removal only (exact full match OR exact trailing leaf header row match)
+        dup_removed = 0
+        if next_headers_raw:
+            raw_next_hdr = next_snap.cells[: len(next_headers_raw)]
+            has_data_nums = bool(_extract_numeric_multiset(
+                tuple(tuple(clean_cell(c) for c in r) for r in raw_next_hdr)
+            ))
+            full_match = (
+                len(next_headers_raw) == len(effective_prev_headers)
+                and all(
+                    all(normalize_text(p) == normalize_text(n) for p, n in zip(pr, nr, strict=True))
+                    for pr, nr in zip(effective_prev_headers, next_headers_raw, strict=True)
+                )
+            )
+            leaf_match = (
+                len(next_headers_raw) == 1
+                and len(effective_prev_headers) >= 1
+                and all(normalize_text(p) == normalize_text(n) for p, n in zip(effective_prev_headers[-1], next_headers_raw[0], strict=True))
+            )
+            if (full_match or leaf_match) and not has_data_nums:
+                dup_removed = len(next_headers_raw)
+                next_kept_rows = list(next_data_rows)
+                next_kept_indices = list(next_data_indices)
+                pc2 = PostCheckResult("provable_duplicate_header_removal_only", True, f"removed {dup_removed} duplicate header row(s)")
+            else:
+                next_kept_rows = list(next_data_rows)
+                next_kept_indices = list(next_data_indices)
+                pc2 = PostCheckResult("provable_duplicate_header_removal_only", False, "next_header_not_provably_identical")
+        else:
+            next_kept_rows = list(next_data_rows)
+            next_kept_indices = list(next_data_indices)
+            pc2 = PostCheckResult("provable_duplicate_header_removal_only", True, "0_rows_removed")
+
+        prev_projected = [tuple(clean_cell(row[c] if c < len(row) else "") for c in prev_eff) for row in prev_snap.cells]
+        prev_boxes = [
+            tuple(
+                prev_snap.cell_boxes[r][c] if r < len(prev_snap.cell_boxes) and c < len(prev_snap.cell_boxes[r]) else None
+                for c in prev_eff
+            )
+            for r in range(len(prev_snap.cells))
+        ]
+        next_kept_boxes = [
+            tuple(
+                next_snap.cell_boxes[sr][c] if sr < len(next_snap.cell_boxes) and c < len(next_snap.cell_boxes[sr]) else None
+                for c in next_eff
+            )
+            for sr in next_kept_indices
+        ]
+        merged_cells = prev_projected + next_kept_rows
+        merged_boxes = prev_boxes + next_kept_boxes
+
+        # PC1: Row & numeric value conservation
+        expected_rows = len(prev_snap.cells) + len(next_snap.cells) - dup_removed
+        expected_raw = [tuple(clean_cell(c) for c in r) for r in prev_snap.cells] + [
+            tuple(clean_cell(c) for c in next_snap.cells[sr]) for sr in next_kept_indices
+        ]
+        exp_nums = _extract_numeric_multiset(expected_raw)
+        act_nums = _extract_numeric_multiset(merged_cells)
+        per_row_ok = len(merged_cells) == expected_rows == len(expected_raw) and all(
+            _extract_numeric_multiset((rr,)) == _extract_numeric_multiset((mr,))
+            and Counter(normalize_text(c) for c in rr if clean_cell(c))
+            == Counter(normalize_text(c) for c in mr if clean_cell(c))
+            for rr, mr in zip(expected_raw, merged_cells, strict=True)
+        )
+        pc1 = PostCheckResult(
+            "row_and_value_conservation",
+            per_row_ok and exp_nums == act_nums,
+            f"rows={len(merged_cells)}/{expected_rows}, numeric_tokens={sum(act_nums.values())}/{sum(exp_nums.values())}",
+        )
+
+        # PC3: Ordered bijective column map
+        p_idx = [cm.prev_col_index for cm in column_map]
+        n_idx = [cm.next_col_index for cm in column_map]
+        bijective = (
+            len(column_map) == len(prev_eff) == len(next_eff)
+            and p_idx == list(prev_eff)
+            and n_idx == list(next_eff)
+        )
+        pc3 = PostCheckResult("ordered_semantic_key_col_map", bijective, f"cols={len(column_map)}, bijective={bijective}")
+
+        # PC4: Physical page & per-row bbox provenance
+        row_prov: list[RowProvenance] = []
+        next_row_prov: list[RowProvenance] = []
+        missing_bbox = False
+        out_of_bounds = False
+
+        for r_idx in range(len(prev_snap.cells)):
+            rb = _row_bbox_from_snapshot(prev_snap, r_idx)
+            if rb is None:
+                missing_bbox = True
+                continue
+            if not _bbox_within_page(rb, prev_snap.page_width, prev_snap.page_height):
+                out_of_bounds = True
+            row_prov.append(RowProvenance(len(row_prov), prev_snap.page, prev_snap.physical_page_id, prev_snap.table_index, r_idx, rb, prev_boxes[r_idx]))
+
+        for k_idx, sr in enumerate(next_kept_indices):
+            rb = _row_bbox_from_snapshot(next_snap, sr)
+            if rb is None:
+                missing_bbox = True
+                continue
+            if not _bbox_within_page(rb, next_snap.page_width, next_snap.page_height):
+                out_of_bounds = True
+            rp = RowProvenance(len(row_prov), next_snap.page, next_snap.physical_page_id, next_snap.table_index, sr, rb, next_kept_boxes[k_idx])
+            row_prov.append(rp)
+            next_row_prov.append(rp)
+
+        pc4_ok = not missing_bbox and not out_of_bounds and len(row_prov) == len(merged_cells)
+        pc4 = PostCheckResult("physical_page_and_bbox_provenance", pc4_ok, f"traced_rows={len(row_prov)}/{len(merged_cells)}, missing_bbox={missing_bbox}")
+
+        # PC5: Evidenced caption / section / unit / header provenance inheritance
+        snip_map = {k: v for k, v in inherited_basis.evidence_snippets if v and str(v).strip()}
+        anchors_ok = (
+            (inherited_basis.caption is None or (inherited_basis.caption_source_page is not None and "caption" in snip_map))
+            and (inherited_basis.section_title is None or (inherited_basis.section_source_page is not None and "section" in snip_map))
+            and (inherited_basis.unit is None or (inherited_basis.unit_source_page is not None and "unit" in snip_map))
+        )
+        has_provenance = any(
+            x is not None for x in (inherited_basis.caption, inherited_basis.section_title, inherited_basis.header_source_page)
+        )
+        no_unit_conflict = (
+            next_ctx["unit_hint"] is None
+            or inherited_basis.unit is None
+            or normalize_text(next_ctx["unit_hint"]) == normalize_text(inherited_basis.unit)
+        )
+        pc5 = PostCheckResult(
+            "evidenced_caption_and_unit_inheritance",
+            anchors_ok and has_provenance and no_unit_conflict,
+            f"caption@{inherited_basis.caption_source_page}, section@{inherited_basis.section_source_page}, unit@{inherited_basis.unit_source_page}",
+        )
+
+        post_checks = (pc1, pc2, pc3, pc4, pc5)
+        return post_checks, all(pc.passed for pc in post_checks), dup_removed, {
+            "effective_header_rows": effective_prev_headers,
+            "eff_cols": prev_eff,
+            "merged_cells": merged_cells,
+            "merged_cell_boxes": merged_boxes,
+            "next_kept_rows": next_kept_rows,
+            "next_kept_boxes": next_kept_boxes,
+            "row_provenance": row_prov,
+            "next_row_provenance": next_row_prov,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Module 7: Selective OCR Protocol (Budgeted, Isolated, Crop-Capable)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OcrBox:
+    text: str
+    bbox: BBox
+    confidence: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"text": self.text, "bbox": [round(v, 2) for v in self.bbox], "confidence": round(self.confidence, 4)}
+
+
+@dataclass(frozen=True)
+class OcrPage:
+    page: int
+    text: str
+    boxes: tuple[OcrBox, ...] = ()
+    confidence: float = 0.0
+    error: str | None = None
+    failure_reason: str | None = None
+    engine_name: str = "unavailable"
+    physical_page_id: str | None = None
+    region_bbox: BBox | None = None
+    elapsed_ms: float = 0.0
+    promoted_to_verified: bool = False
+    adapter_invoked: bool = False
+
+    def __post_init__(self) -> None:
+        if self.promoted_to_verified is not False:
+            raise ValueError("OCR output must remain isolated (promoted_to_verified must be False)")
+        if self.error and self.failure_reason is None:
+            object.__setattr__(self, "failure_reason", self.error)
+        elif self.failure_reason and self.error is None:
+            object.__setattr__(self, "error", self.failure_reason)
+
+    @property
+    def ok(self) -> bool:
+        return self.failure_reason is None and self.error is None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "page": self.page,
+            "physical_page_id": self.physical_page_id or f"page:{self.page}",
+            "region_bbox": [round(v, 2) for v in self.region_bbox] if self.region_bbox else None,
+            "text": self.text,
+            "confidence": round(self.confidence, 4),
+            "failure_reason": self.failure_reason,
+            "engine_name": self.engine_name,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "promoted_to_verified": False,
+        }
+
+
+class OcrEngine(Protocol):
+    name: str
+    def is_available(self) -> bool: ...
+    def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: BBox | None = None) -> OcrPage: ...
+
+
+class UnavailableOcrEngine:
+    name: str = "unavailable"
+
+    def is_available(self) -> bool:
+        return False
+
+    def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: BBox | None = None) -> OcrPage:
+        return OcrPage(
+            page=page, text="", failure_reason="ocr_engine_unavailable",
+            engine_name=self.name, physical_page_id=f"page:{page}", region_bbox=region_bbox,
+        )
+
+
+def _render_pdf_region_pil(path: Path, page: int, *, dpi: int, region_bbox: BBox | None = None) -> Any:
+    import pypdfium2 as pdfium  # type: ignore[import-not-found]
+    pdf_doc = pdfium.PdfDocument(str(path))
+    try:
+        if page < 1 or page > len(pdf_doc):
+            raise IndexError(f"page_out_of_range:{page}")
+        pdf_page = pdf_doc[page - 1]
+        pw, ph = pdf_page.get_size()
+        scale = dpi / 72.0
+        pil_img = pdf_page.render(scale=scale).to_pil()
+        if region_bbox is not None and pw > 0 and ph > 0:
+            iw, ih = pil_img.size
+            x0, y0, x1, y1 = region_bbox
+            crop_box = (
+                max(0, int((x0 / pw) * iw)),
+                max(0, int((y0 / ph) * ih)),
+                min(iw, int((x1 / pw) * iw)),
+                min(ih, int((y1 / ph) * ih)),
+            )
+            if crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]:
+                pil_img = pil_img.crop(crop_box)
+        return pil_img
+    finally:
+        pdf_doc.close()
+
+
+class TesseractOcrEngine:
+    name: str = "tesseract_cli"
+
+    def __init__(self, binary_path: str | Path | None = None, *, lang: str = "chi_sim+eng", dpi: int = 200) -> None:
+        self._binary = str(binary_path) if binary_path is not None else shutil.which("tesseract")
+        self._lang = lang
+        self._dpi = dpi
+
+    def is_available(self) -> bool:
+        return bool(self._binary and Path(self._binary).is_file()) and bool(importlib.util.find_spec("pypdfium2"))
+
+    def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: BBox | None = None) -> OcrPage:
+        started = time.perf_counter()
+        if not self.is_available() or not self._binary:
+            return OcrPage(page=page, text="", failure_reason="ocr_engine_unavailable", engine_name=self.name, region_bbox=region_bbox)
+        try:
+            pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox)
+            img_w, img_h = pil_img.size
+        except Exception as exc:
+            return OcrPage(page=page, text="", failure_reason=f"ocr_render_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
+
+        with tempfile.TemporaryDirectory(prefix="sci_ocr_") as tmp_dir:
+            img_path = Path(tmp_dir) / f"p{page}.png"
+            pil_img.save(img_path, format="PNG")
+            rem = max(0.05, float(timeout_seconds) - (time.perf_counter() - started))
+            try:
+                proc = subprocess.run(
+                    [self._binary, str(img_path), "stdout", "-l", self._lang, "--psm", "6", "tsv"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=rem, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return OcrPage(page=page, text="", failure_reason="ocr_timeout", engine_name=self.name, region_bbox=region_bbox)
+            if proc.returncode != 0:
+                return OcrPage(page=page, text="", failure_reason=f"ocr_nonzero_exit:{proc.returncode}", engine_name=self.name, region_bbox=region_bbox)
+
+            boxes, words, confs = [], [], []
+            for line in proc.stdout.splitlines()[1:]:
+                parts = line.split("\t")
+                if len(parts) < 12 or not parts[11].strip():
+                    continue
+                try:
+                    l, t, bw, bh = float(parts[6]) / max(1, img_w), float(parts[7]) / max(1, img_h), float(parts[8]) / max(1, img_w), float(parts[9]) / max(1, img_h)
+                    conf = max(0.0, min(100.0, float(parts[10]))) / 100.0
+                except ValueError:
+                    continue
+                word = parts[11].strip()
+                boxes.append(OcrBox(word, (l, t, l + bw, t + bh), conf))
+                words.append(word)
+                confs.append(conf)
+            return OcrPage(
+                page=page,
+                text=" ".join(words),
+                boxes=tuple(boxes),
+                confidence=(sum(confs) / len(confs)) if confs else 0.0,
+                engine_name=self.name,
+                physical_page_id=f"page:{page}",
+                region_bbox=region_bbox,
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+                adapter_invoked=True,
+            )
+
+
+class RapidOcrEngine:
+    name: str = "rapidocr_onnxruntime"
+
+    def __init__(self, *, dpi: int = 200) -> None:
+        self._dpi = dpi
+        self._runner: Any = None
+
+    def is_available(self) -> bool:
+        return bool(importlib.util.find_spec("rapidocr_onnxruntime")) and bool(importlib.util.find_spec("pypdfium2"))
+
+    def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: BBox | None = None) -> OcrPage:
+        started = time.perf_counter()
+        if not self.is_available():
+            return OcrPage(page=page, text="", failure_reason="ocr_engine_unavailable", engine_name=self.name, region_bbox=region_bbox)
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+            if self._runner is None:
+                self._runner = RapidOCR()
+            pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox)
+            img_w, img_h = pil_img.size
+            result, _ = self._runner(np.asarray(pil_img))
+        except Exception as exc:
+            return OcrPage(page=page, text="", failure_reason=f"ocr_execution_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
+
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if elapsed_ms > timeout_seconds * 1000.0:
+            return OcrPage(page=page, text="", failure_reason="ocr_timeout", engine_name=self.name, region_bbox=region_bbox, elapsed_ms=elapsed_ms)
+
+        boxes, lines, confs = [], [], []
+        for poly, txt, score in result or ():
+            xs = [float(pt[0]) / max(1, img_w) for pt in poly]
+            ys = [float(pt[1]) / max(1, img_h) for pt in poly]
+            conf = float(score)
+            boxes.append(OcrBox(str(txt), (min(xs), min(ys), max(xs), max(ys)), conf))
+            lines.append(str(txt))
+            confs.append(conf)
+        return OcrPage(
+            page=page,
+            text="\n".join(lines),
+            boxes=tuple(boxes),
+            confidence=(sum(confs) / len(confs)) if confs else 0.0,
+            engine_name=self.name,
+            physical_page_id=f"page:{page}",
+            region_bbox=region_bbox,
+            elapsed_ms=elapsed_ms,
+            adapter_invoked=True,
+        )
+
+
+def detect_offline_ocr_engine() -> tuple[OcrEngine, dict[str, Any]]:
+    rapid = RapidOcrEngine()
+    if rapid.is_available():
+        return rapid, {"available": True, "selected_engine": rapid.name}
+    tess = TesseractOcrEngine()
+    if tess.is_available():
+        return tess, {"available": True, "selected_engine": tess.name}
+    unavail = UnavailableOcrEngine()
+    return unavail, {"available": False, "selected_engine": unavail.name}
+
+
+def run_selective_ocr_shadow(
+    path: Path,
+    targets: Sequence[tuple[int, BBox | None]],
+    *,
+    engine: OcrEngine,
+    timeout_seconds: float = DEFAULT_OCR_TIMEOUT_SECONDS,
+) -> tuple[OcrPage, ...]:
+    """Execute bounded single-worker OCR on candidate pages or cropped bboxes."""
+    global _ACTIVE_HUNG_THREAD
+    capped = list(dict.fromkeys(targets))[:MAX_OCR_REGIONS]
+    if not capped:
+        return ()
+    results: list[OcrPage] = []
+    page_budget_used: set[int] = set()
+    with _SINGLE_WORKER_LOCK:
+        for page_num, bbox in capped:
+            if bbox is None:
+                if page_num not in page_budget_used and len(page_budget_used) >= MAX_OCR_PAGES:
+                    continue
+                page_budget_used.add(page_num)
+            if _ACTIVE_HUNG_THREAD is not None and _ACTIVE_HUNG_THREAD.is_alive():
+                results.append(OcrPage(page=page_num, text="", failure_reason="ocr_worker_busy_after_timeout", engine_name=engine.name, region_bbox=bbox))
+                continue
+            _ACTIVE_HUNG_THREAD = None
+            holder: dict[str, Any] = {"res": None, "err": None}
+            done = threading.Event()
+
+            def _worker() -> None:
+                try:
+                    holder["res"] = engine.recognize(path, page_num, timeout_seconds=timeout_seconds, region_bbox=bbox)
+                except BaseException as exc:  # noqa: BLE001
+                    holder["err"] = exc
+                finally:
+                    done.set()
+
+            th = threading.Thread(target=_worker, name=f"sci-ocr-p{page_num}", daemon=True)
+            th.start()
+            if not done.wait(timeout=timeout_seconds):
+                if th.is_alive():
+                    _ACTIVE_HUNG_THREAD = th
+                results.append(OcrPage(page=page_num, text="", failure_reason="ocr_timeout", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
+            elif holder["err"] is not None:
+                results.append(OcrPage(page=page_num, text="", failure_reason=f"ocr_error:{type(holder['err']).__name__}", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
+            elif isinstance(holder["res"], OcrPage):
+                res = holder["res"]
+                if res.page != page_num:
+                    results.append(OcrPage(page=page_num, text="", failure_reason="ocr_page_mismatch", engine_name=res.engine_name, region_bbox=bbox, adapter_invoked=True))
+                else:
+                    results.append(dataclasses.replace(res, promoted_to_verified=False, adapter_invoked=True))
+    return tuple(results)
+
+
+# ---------------------------------------------------------------------------
+# Module 8: PDF Backend Adapters (fitz -> pdfplumber+pypdf -> pdftotext/pdfminer)
+# ---------------------------------------------------------------------------
+
+
+def probe_environment() -> dict[str, Any]:
+    """Report available Python PDF/OCR libraries and container CLI binaries."""
+    return {
+        "python_libs": {
+            name: bool(importlib.util.find_spec(name))
+            for name in ("fitz", "pdfplumber", "pypdf", "pdfminer", "pypdfium2", "rapidocr_onnxruntime", "PIL")
+        },
+        "cli_tools": {
+            cmd: shutil.which(cmd)
+            for cmd in ("pdftotext", "pdfinfo", "pdftoppm", "tesseract", "fc-list")
+        },
+    }
+
+
+def classify_pdf_readability(path: Path) -> tuple[str, str | None]:
+    """Distinguish missing/broken PDF vs password-locked vs owner-restricted vs readable."""
+    if not path.is_file():
+        return "unreadable_pdf", "file_not_found"
+    try:
+        header = path.read_bytes()[:1024]
+        if b"%PDF-" not in header:
+            return "unreadable_pdf", "missing_pdf_header"
+    except OSError as exc:
+        return "unreadable_pdf", f"io_error:{type(exc).__name__}"
+
+    if importlib.util.find_spec("fitz"):
+        try:
+            import fitz  # type: ignore[import-not-found]
+            doc = fitz.open(str(path))
+            try:
+                if doc.needs_pass:
+                    if not doc.authenticate(""):
+                        return "encrypted_password_required", "user_password_required"
+                    return "owner_restricted_opened", "empty_password_authenticated"
+                if doc.is_encrypted:
+                    return "owner_restricted_opened", "owner_permissions_restricted"
+                if len(doc) == 0:
+                    return "unreadable_pdf", "zero_pages"
+                return "readable", None
+            finally:
+                doc.close()
+        except Exception as exc:
+            return "unreadable_pdf", f"fitz_open_failed:{type(exc).__name__}"
+
+    if importlib.util.find_spec("pypdf"):
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(str(path))
+            if reader.is_encrypted:
+                try:
+                    ok = reader.decrypt("")
+                    if not ok:
+                        return "encrypted_password_required", "user_password_required"
+                    return "owner_restricted_opened", "empty_password_authenticated"
+                except Exception:
+                    return "encrypted_password_required", "decrypt_failed"
+            if len(reader.pages) == 0:
+                return "unreadable_pdf", "zero_pages"
+            return "readable", None
+        except Exception as exc:
+            return "unreadable_pdf", f"pypdf_open_failed:{type(exc).__name__}"
+
+    return "readable", None
+
+
+def _group_words_to_blocks(
+    words: Sequence[WordBox],
+    *,
+    page: int,
+    physical_page_id: str,
+    page_width: float,
+    page_height: float,
+    extraction_method: str,
+) -> tuple[TextBlock, ...]:
+    """Assemble page words into geometric paragraph blocks cleanly respecting column gutters."""
+    vis_lines = _cluster_words_into_lines(words)
+    if not vis_lines:
+        return ()
+
+    # Split a visual line at wide horizontal column gutters BEFORE forming paragraphs
+    gutter_thresh = max(14.0, 0.03 * max(1.0, page_width))
+    line_segments: list[TextLine] = []
+    for ln in vis_lines:
+        seg_start = 0
+        for i in range(len(ln) - 1):
+            if ln[i + 1].bbox[0] - ln[i].bbox[2] >= gutter_thresh:
+                part = ln[seg_start : i + 1]
+                line_segments.append(_make_text_line(part))
+                seg_start = i + 1
+        line_segments.append(_make_text_line(ln[seg_start:]))
+
+    # Group consecutive vertically adjacent segments with horizontal overlap into blocks
+    blocks_raw: list[list[TextLine]] = []
+    for seg in sorted(line_segments, key=lambda s: (s.bbox[1], s.bbox[0])):
+        placed = False
+        seg_xc = (seg.bbox[0] + seg.bbox[2]) / 2.0
+        for blk_lines in reversed(blocks_raw):
+            prev = blk_lines[-1]
+            line_h = max(6.0, prev.bbox[3] - prev.bbox[1])
+            dy = seg.bbox[1] - prev.bbox[3]
+            if -0.3 * line_h <= dy <= 0.9 * line_h:
+                ov = _interval_overlap(prev.bbox[0], prev.bbox[2], seg.bbox[0], seg.bbox[2])
+                min_w = max(1.0, min(prev.bbox[2] - prev.bbox[0], seg.bbox[2] - seg.bbox[0]))
+                if ov / min_w >= 0.35 or (prev.bbox[0] - 8.0 <= seg_xc <= prev.bbox[2] + 8.0):
+                    # Split if font size jumps sharply (heading -> body)
+                    if abs(seg.font_size - prev.font_size) <= 1.5 and seg.is_bold == prev.is_bold:
+                        blk_lines.append(seg)
+                        placed = True
+                        break
+        if not placed:
+            blocks_raw.append([seg])
+
+    blocks_raw.sort(key=lambda bl: (bl[0].bbox[1], bl[0].bbox[0]))
+    out: list[TextBlock] = []
+    for idx, bl in enumerate(blocks_raw, 1):
+        bx0 = min(l.bbox[0] for l in bl)
+        by0 = min(l.bbox[1] for l in bl)
+        bx1 = max(l.bbox[2] for l in bl)
+        by1 = max(l.bbox[3] for l in bl)
+        avg_sz = sum(l.font_size for l in bl) / len(bl)
+        is_bold = sum(1 for l in bl if l.is_bold) >= max(1, (len(bl) + 1) // 2)
+        text = "\n".join(l.text for l in bl)
+        out.append(
+            TextBlock(
+                block_id=f"p{page}_b{idx:02d}",
+                page=page,
+                physical_page_id=physical_page_id,
+                bbox=(bx0, by0, bx1, by1),
+                text=text,
+                lines=tuple(bl),
+                avg_font_size=avg_sz,
+                is_bold=is_bold,
+                extraction_method=extraction_method,
+                confidence=0.98,
+            )
+        )
+    return tuple(out)
+
+
+def _make_text_line(words: Sequence[WordBox]) -> TextLine:
+    text = " ".join(w.text for w in words).strip()
+    bx0 = min(w.bbox[0] for w in words)
+    by0 = min(w.bbox[1] for w in words)
+    bx1 = max(w.bbox[2] for w in words)
+    by1 = max(w.bbox[3] for w in words)
+    avg_sz = sum(w.font_size for w in words) / len(words)
+    bold = sum(1 for w in words if w.is_bold) >= max(1, (len(words) + 1) // 2)
+    return TextLine(text=text, bbox=(bx0, by0, bx1, by1), font_size=avg_sz, is_bold=bold)
+
+
+def _extract_pages_with_fitz(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+    import fitz  # type: ignore[import-not-found]
+    doc = fitz.open(str(path))
+    try:
+        if doc.needs_pass:
+            doc.authenticate("")
+        bookmarks = tuple((str(t), int(p), int(l)) for l, t, p in doc.get_toc() if p >= 1)
+        pages: list[PageLayout] = []
+        for idx, page in enumerate(doc, 1):
+            pw, ph = float(page.rect.width), float(page.rect.height)
+            pid = f"pdfobj:{page.xref}" if getattr(page, "xref", None) else f"page:{idx}"
+            raw_dict = page.get_text("dict")
+            blocks: list[TextBlock] = []
+            words: list[WordBox] = []
+            images: list[ImageRegion] = []
+            blk_counter = 0
+
+            for b in raw_dict.get("blocks", []):
+                btype = b.get("type", 0)
+                bbox = tuple(float(v) for v in b.get("bbox", (0, 0, 0, 0)))
+                if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                    continue
+                if btype == 1:
+                    images.append(ImageRegion(f"p{idx}_img{len(images)+1:02d}", idx, pid, bbox, int(b.get("width", 0)), int(b.get("height", 0))))
+                    continue
+                if btype != 0:
+                    continue
+                tlines: list[TextLine] = []
+                for ln in b.get("lines", []):
+                    spans: list[TextSpan] = []
+                    for sp in ln.get("spans", []):
+                        stxt = sp.get("text", "")
+                        sb = tuple(float(v) for v in sp.get("bbox", (0, 0, 0, 0)))
+                        flags = int(sp.get("flags", 0))
+                        font_name = str(sp.get("font", ""))
+                        is_bold = bool(flags & 16) or ("bold" in font_name.lower())
+                        is_italic = bool(flags & 2) or ("italic" in font_name.lower())
+                        orig = sp.get("origin")
+                        spans.append(TextSpan(stxt, sb, float(sp.get("size", 10.0)), font_name, is_bold, is_italic, float(orig[1]) if orig else None))
+                    ltxt = reconstruct_line_from_spans(spans)
+                    if not ltxt.strip():
+                        continue
+                    lb = tuple(float(v) for v in ln.get("bbox", (0, 0, 0, 0)))
+                    sizes = [s.font_size for s in spans if s.text.strip()]
+                    avg_sz = sum(sizes) / len(sizes) if sizes else 10.0
+                    bold = any(s.is_bold for s in spans if s.text.strip())
+                    dir_v = ln.get("dir", (1.0, 0.0))
+                    rot = 90.0 if abs(dir_v[1]) > abs(dir_v[0]) else 0.0
+                    tlines.append(TextLine(ltxt, lb, avg_sz, bold, False, rot, spans[0].font_name if spans else "", tuple(spans)))
+                if not tlines:
+                    continue
+                blk_counter += 1
+                avg_sz = sum(l.font_size for l in tlines) / len(tlines)
+                is_bold = sum(1 for l in tlines if l.is_bold) >= max(1, (len(tlines) + 1) // 2)
+                rot = tlines[0].rotation
+                blocks.append(
+                    TextBlock(
+                        block_id=f"p{idx}_b{blk_counter:02d}",
+                        page=idx,
+                        physical_page_id=pid,
+                        bbox=bbox,
+                        text="\n".join(l.text for l in tlines),
+                        lines=tuple(tlines),
+                        avg_font_size=avg_sz,
+                        is_bold=is_bold,
+                        rotation=rot,
+                        extraction_method="pymupdf_dict",
+                    )
+                )
+
+            for w_item in page.get_text("words"):
+                wx0, wy0, wx1, wy1, wtxt = float(w_item[0]), float(w_item[1]), float(w_item[2]), float(w_item[3]), str(w_item[4])
+                if wtxt.strip():
+                    words.append(WordBox(wtxt, (wx0, wy0, wx1, wy1)))
+
+            vlines: list[VectorLine] = []
+            for drw in page.get_drawings():
+                for item in drw.get("items", []):
+                    kind = item[0]
+                    if kind == "l":
+                        p0, p1 = item[1], item[2]
+                        vlines.append(VectorLine(float(p0.x), float(p0.y), float(p1.x), float(p1.y)))
+                    elif kind == "re":
+                        rect = item[1]
+                        if rect.height <= 3.5:
+                            vlines.append(VectorLine(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+                        elif rect.width <= 3.5:
+                            vlines.append(VectorLine(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
+
+            pg_layout = PageLayout(
+                page=idx, physical_page_id=pid, width=pw, height=ph,
+                blocks=tuple(blocks), words=tuple(words), vector_lines=tuple(vlines),
+                images=tuple(images), raw_text=page.get_text("text") or "", extraction_method="pymupdf_dict",
+            )
+            booktabs = extract_booktabs_tables_from_page(pg_layout)
+            pages.append(dataclasses.replace(pg_layout, tables=booktabs))
+        return tuple(pages), bookmarks
+    finally:
+        doc.close()
+
+
+def _extract_pages_with_pdfplumber(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+    import pdfplumber  # type: ignore[import-not-found]
+    bookmarks: list[tuple[str, int, int]] = []
+    if importlib.util.find_spec("pypdf"):
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(str(path))
+            if reader.is_encrypted:
+                reader.decrypt("")
+            outline = getattr(reader, "outline", None)
+            if outline:
+                def _walk(items: Any, level: int) -> None:
+                    for it in items:
+                        if isinstance(it, list):
+                            _walk(it, level + 1)
+                        else:
+                            t = getattr(it, "title", None)
+                            if t:
+                                try:
+                                    pg = reader.get_destination_page_number(it)
+                                    if pg is not None and pg >= 0:
+                                        bookmarks.append((str(t).strip(), int(pg) + 1, level))
+                                except Exception:
+                                    pass
+                _walk(outline, 1)
+        except Exception:
+            pass
+
+    pages: list[PageLayout] = []
+    with pdfplumber.open(str(path)) as pdf:
+        for idx, page in enumerate(pdf.pages, 1):
+            pw, ph = float(page.width), float(page.height)
+            p_obj = getattr(page, "page_obj", None)
+            pageid = getattr(p_obj, "pageid", None)
+            pid = f"pdfobj:{pageid}" if pageid is not None else f"page:{idx}"
+
+            raw_words = page.extract_words(extra_attrs=["fontname", "size"]) or []
+            words: list[WordBox] = []
+            for w in raw_words:
+                fn = str(w.get("fontname", ""))
+                sz = float(w.get("size", 10.0))
+                is_bold = "bold" in fn.lower() or "black" in fn.lower()
+                words.append(WordBox(str(w["text"]), (float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"])), sz, is_bold))
+
+            blocks = _group_words_to_blocks(words, page=idx, physical_page_id=pid, page_width=pw, page_height=ph, extraction_method="pdfplumber_layout")
+
+            vlines: list[VectorLine] = []
+            for ln in getattr(page, "lines", []) or []:
+                vlines.append(VectorLine(float(ln["x0"]), float(ln["top"]), float(ln["x1"]), float(ln["bottom"])))
+            for rc in getattr(page, "rects", []) or []:
+                rw, rh = float(rc["x1"]) - float(rc["x0"]), float(rc["bottom"]) - float(rc["top"])
+                if rh <= 3.5 or rw <= 3.5:
+                    vlines.append(VectorLine(float(rc["x0"]), float(rc["top"]), float(rc["x1"]), float(rc["bottom"])))
+
+            images: list[ImageRegion] = []
+            for img in getattr(page, "images", []) or []:
+                ib = (float(img["x0"]), float(img["top"]), float(img["x1"]), float(img["bottom"]))
+                if ib[2] > ib[0] and ib[3] > ib[1]:
+                    images.append(ImageRegion(f"p{idx}_img{len(images)+1:02d}", idx, pid, ib))
+
+            # First extract lattice tables if fully ruled
+            lattice_snaps: list[TableSnapshot] = []
+            try:
+                found_tbls = page.find_tables() or []
+            except Exception:
+                found_tbls = []
+            for tidx, tbl in enumerate(found_tbls):
+                raw_cells = tbl.extract() or []
+                if not raw_cells:
+                    continue
+                tb = tuple(float(v) for v in tbl.bbox)
+                cols = tuple(tuple(float(v) for v in col.bbox) for col in tbl.columns)
+                cboxes = tuple(
+                    tuple(tuple(float(v) for v in box) if box is not None else None for box in row.cells)
+                    for row in tbl.rows
+                )
+                cap, tlbl, uhint, tabove, sabove, b_above, b_below = _find_caption_and_body_context(tb, idx, blocks, ph)
+                lattice_snaps.append(
+                    TableSnapshot(
+                        page=idx, physical_page_id=pid, bbox=tb, columns=cols,
+                        cells=tuple(tuple(c for c in row) for row in raw_cells),
+                        cell_boxes=cboxes, page_width=pw, page_height=ph,
+                        text_above=tabove, section_text=sabove, table_index=tidx,
+                        caption=cap, table_label=tlbl, unit_hint=uhint,
+                        extraction_method="lattice_table",
+                        body_text_below=b_below, body_text_above=b_above,
+                    )
+                )
+
+            pg_layout = PageLayout(
+                page=idx, physical_page_id=pid, width=pw, height=ph,
+                blocks=blocks, words=tuple(words), vector_lines=tuple(vlines),
+                images=tuple(images), raw_text=page.extract_text() or "",
+                extraction_method="pdfplumber_layout",
+            )
+            booktabs = extract_booktabs_tables_from_page(pg_layout, existing_tables=lattice_snaps)
+            pages.append(dataclasses.replace(pg_layout, tables=tuple(lattice_snaps) + booktabs))
+    return tuple(pages), tuple(bookmarks)
+
+
+def _extract_pages_with_pypdf(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+    from pypdf import PdfReader
+    reader = PdfReader(str(path))
+    if reader.is_encrypted:
+        reader.decrypt("")
+    pages: list[PageLayout] = []
+    for idx, page in enumerate(reader.pages, 1):
+        box = page.mediabox
+        pw, ph = float(box.width), float(box.height)
+        pid = f"pdfobj:{page.indirect_reference.idnum}" if getattr(page, "indirect_reference", None) else f"page:{idx}"
+        raw = page.extract_text() or ""
+        blocks: list[TextBlock] = []
+        paras = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
+        y_step = max(20.0, (ph - 100.0) / max(1, len(paras)))
+        for b_i, para in enumerate(paras, 1):
+            y0 = 50.0 + (b_i - 1) * y_step
+            blocks.append(TextBlock(f"p{idx}_b{b_i:02d}", idx, pid, (50.0, y0, max(60.0, pw - 50.0), min(ph, y0 + y_step - 4.0)), para, extraction_method="pypdf_text"))
+        pages.append(PageLayout(idx, pid, pw, ph, blocks=tuple(blocks), raw_text=raw, extraction_method="pypdf_text"))
+    return tuple(pages), ()
+
+
+def extract_pdf_pages(path: Path) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+    """Extract raw PageLayouts using best available backend (`fitz` -> `pdfplumber` -> `pypdf`)."""
+    if importlib.util.find_spec("fitz"):
+        return _extract_pages_with_fitz(path)
+    if importlib.util.find_spec("pdfplumber"):
+        return _extract_pages_with_pdfplumber(path)
+    if importlib.util.find_spec("pypdf"):
+        return _extract_pages_with_pypdf(path)
+    raise RuntimeError("No supported PDF backend found (fitz, pdfplumber, or pypdf required).")
+
+
+# ---------------------------------------------------------------------------
+# Module 9: End-to-End Document Orchestration & Output Contract Assembly
+# ---------------------------------------------------------------------------
+
+
+def _table_to_markdown(
+    headers: Sequence[Sequence[str]],
+    rows: Sequence[Sequence[str]],
+    *,
+    caption: str = "",
+    provenance_tag: str = "",
+) -> str:
+    all_rows = list(headers) + list(rows)
+    if not all_rows:
+        return ""
+    ncols = max(len(r) for r in all_rows)
+    col_labels = _collapse_header_columns(headers, ncols) if headers else tuple(f"Col {i+1}" for i in range(ncols))
+    esc = lambda s: clean_cell(s).replace("|", "\\|")
+    lines: list[str] = []
+    if caption:
+        lines.append(f"**{caption}** {provenance_tag}".strip())
+    elif provenance_tag:
+        lines.append(provenance_tag)
+    lines.append("| " + " | ".join(esc(h) or f"Col {i+1}" for i, h in enumerate(col_labels)) + " |")
+    lines.append("| " + " | ".join("---" for _ in range(ncols)) + " |")
+    data = rows if headers else all_rows
+    for row in data:
+        padded = list(row) + [""] * max(0, ncols - len(row))
+        lines.append("| " + " | ".join(esc(c) for c in padded[:ncols]) + " |")
+    return "\n".join(lines)
+
+
+def _mark_blocks_inside_tables(pages: Sequence[PageLayout]) -> tuple[PageLayout, ...]:
+    """Tag raw text blocks enclosed inside detected table bounds as `role='table'` to avoid prose duplication."""
+    out: list[PageLayout] = []
+    protected_roles = frozenset({
+        "caption", "footnote", "running_header", "running_footer", "line_number", "margin_stamp",
+    })
+    for pg in pages:
+        if not pg.tables:
+            out.append(pg)
+            continue
+        new_blocks: list[TextBlock] = []
+        for blk in pg.blocks:
+            if blk.role in protected_roles:
+                new_blocks.append(blk)
+                continue
+            bw = max(1.0, blk.bbox[2] - blk.bbox[0])
+            bh = max(1.0, blk.bbox[3] - blk.bbox[1])
+            b_area = bw * bh
+            inside_table = any(
+                (_interval_overlap(blk.bbox[0], blk.bbox[2], tbl.bbox[0] - 2.0, tbl.bbox[2] + 2.0)
+                 * _interval_overlap(blk.bbox[1], blk.bbox[3], tbl.bbox[1] - 2.0, tbl.bbox[3] + 2.0))
+                / b_area >= 0.65
+                for tbl in pg.tables
+            )
+            new_blocks.append(dataclasses.replace(blk, role="table") if inside_table else blk)
+        out.append(dataclasses.replace(pg, blocks=tuple(new_blocks)))
+    return tuple(out)
+
+
+def run_parsing_pipeline_on_layouts(
+    pages: Sequence[PageLayout],
+    *,
+    bookmarks: Sequence[tuple[str, int, int]] = (),
+    pdf_path: Path | None = None,
+    ocr_engine: OcrEngine | None = None,
+    readability_status: str = "readable",
+    readability_detail: str | None = None,
+    case_id: str = "",
+    output_contract: Any = None,
+) -> dict[str, Any]:
+    """Run the pure deterministic parsing, stitching, health-check, and serialization pipeline."""
+    # 1. Noise classification, health scoring & table-region tagging
+    classified_pages = _mark_blocks_inside_tables(classify_page_noise_and_roles(pages))
+
+    # 2. Reading-order reconstruction per page (XY-Cut)
+    ordered_pages = tuple(
+        dataclasses.replace(pg, blocks=xy_cut_order(pg.blocks, pg.width, pg.height))
+        for pg in classified_pages
+    )
+
+    # 3. Identify unreliable regions (scanned pages, corrupted text blocks, image tables, complex formulas)
+    unreliable_regions: list[dict[str, Any]] = []
+    ocr_targets: list[tuple[int, BBox | None]] = []
+    corrupted_count = 0
+
+    for pg in ordered_pages:
+        healthy_chars = sum(
+            len(re.sub(r"\s+", "", b.text))
+            for b in pg.blocks
+            if b.role not in ("running_header", "running_footer", "line_number", "margin_stamp")
+            and b.health_status != "corrupted"
+        )
+        if healthy_chars < 20 and pg.images:
+            ocr_targets.append((pg.page, None))
+            unreliable_regions.append({
+                "code": "unreadable_scanned_no_ocr",
+                "page": pg.page,
+                "physical_page_id": pg.physical_page_id,
+                "block_id": f"p{pg.page}_page",
+                "bbox": [0.0, 0.0, round(pg.width, 2), round(pg.height, 2)],
+                "extraction_method": pg.extraction_method,
+                "confidence": 0.0,
+                "detail": f"Low healthy text density ({healthy_chars} chars) with {len(pg.images)} embedded image(s).",
+            })
+
+        for blk in pg.blocks:
+            if blk.health_status == "corrupted":
+                corrupted_count += 1
+                ocr_targets.append((pg.page, blk.bbox))
+                unreliable_regions.append({
+                    "code": "font_encoding_corrupted",
+                    "page": blk.page,
+                    "physical_page_id": blk.physical_page_id,
+                    "block_id": blk.block_id,
+                    "bbox": [round(v, 2) for v in blk.bbox],
+                    "extraction_method": blk.extraction_method,
+                    "confidence": round(blk.confidence, 4),
+                    "detail": blk.health_detail or "Encoding corruption detected.",
+                })
+            elif blk.role == "display_formula":
+                unreliable_regions.append({
+                    "code": "complex_formula_layout_uncertain",
+                    "page": blk.page,
+                    "physical_page_id": blk.physical_page_id,
+                    "block_id": blk.block_id,
+                    "bbox": [round(v, 2) for v in blk.bbox],
+                    "extraction_method": blk.extraction_method,
+                    "confidence": round(min(blk.confidence, 0.75), 4),
+                    "detail": "2D display formula layout preserved with uncertainty notice.",
+                })
+
+        # Detect image-based tables: table caption adjacent to image with zero table text
+        for blk in pg.blocks:
+            if blk.role == "caption" and _TABLE_LABEL_RE.search(blk.text):
+                for img in pg.images:
+                    if 0.0 <= (img.bbox[1] - blk.bbox[3]) <= 40.0 or 0.0 <= (blk.bbox[1] - img.bbox[3]) <= 40.0:
+                        has_overlapping_table = any(
+                            _interval_overlap(t.bbox[1], t.bbox[3], img.bbox[1], img.bbox[3]) > 10.0
+                            for t in pg.tables
+                        )
+                        if not has_overlapping_table:
+                            ocr_targets.append((pg.page, img.bbox))
+                            unreliable_regions.append({
+                                "code": "image_table_unparsed",
+                                "page": pg.page,
+                                "physical_page_id": pg.physical_page_id,
+                                "block_id": img.image_id,
+                                "bbox": [round(v, 2) for v in img.bbox],
+                                "extraction_method": "embedded_raster",
+                                "confidence": 0.0,
+                                "detail": f"Raster image adjacent to table caption '{blk.text[:60]}' lacks vector cells.",
+                            })
+
+    # 4. Bounded selective OCR shadow pass
+    ocr_results: tuple[OcrPage, ...] = ()
+    if ocr_targets and pdf_path is not None and ocr_engine is not None and ocr_engine.is_available():
+        ocr_results = run_selective_ocr_shadow(pdf_path, ocr_targets, engine=ocr_engine)
+        recovered_keys: set[tuple[int, BBox | None]] = set()
+        for ores in ocr_results:
+            if ores.ok and ores.text.strip():
+                recovered_keys.add((ores.page, ores.region_bbox))
+                unreliable_regions.append({
+                    "code": "ocr_shadow_unverified",
+                    "page": ores.page,
+                    "physical_page_id": ores.physical_page_id or f"page:{ores.page}",
+                    "block_id": f"p{ores.page}_ocr",
+                    "bbox": [round(v, 2) for v in (ores.region_bbox or (0.0, 0.0, 1.0, 1.0))],
+                    "extraction_method": f"ocr_{'region' if ores.region_bbox else 'page'}",
+                    "confidence": round(ores.confidence, 4),
+                    "detail": f"Shadow OCR recovered {len(ores.text)} chars via {ores.engine_name} (promoted_to_verified=False).",
+                })
+        if recovered_keys:
+            unreliable_regions = [
+                ur for ur in unreliable_regions
+                if not (
+                    ur["code"] == "unreadable_scanned_no_ocr"
+                    and (ur["page"], None) in recovered_keys
+                )
+            ]
+
+    # 5. Hierarchical section tree
+    section_index, ordered_pages = build_scientific_section_index(
+        ordered_pages,
+        bookmarks=bookmarks,
+        corrupted_blocks=corrupted_count,
+        ocr_pages_attempted=len(ocr_results),
+    )
+
+    # 6. Cross-page table stitching
+    raw_page_tables = {pg.page: pg.tables for pg in ordered_pages}
+    stitch_result = ScientificTableStitcher().stitch(raw_page_tables, section_index)
+
+    for dec in stitch_result.low_confidence_candidates:
+        unreliable_regions.append({
+            "code": "table_stitch_low_confidence",
+            "page": dec.next_page,
+            "physical_page_id": dec.next_physical_page_id,
+            "block_id": f"p{dec.prev_page}_t{dec.prev_table_index}_p{dec.next_page}_t{dec.next_table_index}",
+            "bbox": [round(v, 2) for v in dec.next_bbox],
+            "extraction_method": "table_stitcher",
+            "confidence": 0.5,
+            "detail": f"Cross-page table pair scored {dec.total_score}/8; kept separate.",
+        })
+
+    # 7. Assemble clean structured Markdown & sources
+    sources: list[dict[str, Any]] = []
+    all_blocks_out: list[dict[str, Any]] = []
+    footnotes_out: list[dict[str, Any]] = []
+    captions_out: list[dict[str, Any]] = []
+    formulas_out: list[dict[str, Any]] = []
+    md_parts: list[str] = []
+
+    stitched_by_root = {(st.source_pages[0], st.snapshot.table_index): st for st in stitch_result.stitched_tables}
+    ocr_by_page = {}
+    for ores in ocr_results:
+        if ores.ok and ores.text.strip():
+            ocr_by_page.setdefault(ores.page, []).append(ores)
+
+    for pg in ordered_pages:
+        page_alerts = [
+            ur for ur in unreliable_regions
+            if ur["page"] == pg.page and ur["code"] in ("unreadable_scanned_no_ocr", "image_table_unparsed")
+        ]
+        page_tbls = stitch_result.page_tables.get(pg.page, ())
+        tbl_by_idx = {t.table_index: t for t in page_tbls}
+
+        render_stream_inputs: list[TextBlock] = []
+        for blk in pg.blocks:
+            if blk.role in ("running_header", "running_footer", "line_number", "margin_stamp"):
+                continue
+            if blk.role == "table":
+                if blk.health_status == "corrupted":
+                    bdict = blk.to_dict()
+                    all_blocks_out.append(bdict)
+                    md_parts.append(
+                        f"> [!WARNING] Unreliable region `{blk.block_id}` on p.{blk.page} "
+                        f"(`font_encoding_corrupted`, bbox={tuple(bdict['bbox'])}): {blk.health_detail}."
+                    )
+                continue
+            render_stream_inputs.append(blk)
+
+        for tbl in page_tbls:
+            render_stream_inputs.append(
+                TextBlock(
+                    block_id=f"__tbl__{tbl.table_index}",
+                    page=pg.page,
+                    physical_page_id=tbl.physical_page_id,
+                    bbox=tbl.bbox,
+                    text="",
+                    role="__table_anchor__",
+                )
+            )
+
+        ordered_render = xy_cut_order(render_stream_inputs, pg.width, pg.height)
+        for item in ordered_render:
+            if item.role == "__table_anchor__":
+                tidx = int(item.block_id.split("__")[-1])
+                tbl = tbl_by_idx[tidx]
+                st = stitched_by_root.get((pg.page, tbl.table_index))
+                if st is not None:
+                    cap_txt = "" if (md_parts and (st.inherited_basis.caption or tbl.caption) in md_parts[-1]) else (st.inherited_basis.caption or tbl.caption)
+                    md_parts.append(
+                        _table_to_markdown(
+                            st.header_rows,
+                            st.snapshot.cells[len(st.header_rows):],
+                            caption=cap_txt,
+                            provenance_tag=f"[pages {st.source_pages[0]}..{st.source_pages[-1]} | {st.table_id}]",
+                        )
+                    )
+                else:
+                    eff = _effective_column_indices(tbl)
+                    hdrs, data_rows, _ = _extract_header_and_data_rows(tbl, eff)
+                    cap_txt = "" if (md_parts and tbl.caption and tbl.caption in md_parts[-1]) else tbl.caption
+                    md_parts.append(
+                        _table_to_markdown(
+                            hdrs,
+                            data_rows,
+                            caption=cap_txt,
+                            provenance_tag=f"[p.{tbl.page} | t{tbl.table_index}]",
+                        )
+                    )
+                continue
+
+            bdict = item.to_dict()
+            all_blocks_out.append(bdict)
+            sources.append({
+                "page": item.page,
+                "physical_page_id": item.physical_page_id,
+                "block_id": item.block_id,
+                "section_path": list(item.section_path),
+                "bbox": bdict["bbox"],
+                "extraction_method": item.extraction_method,
+                "confidence": bdict["confidence"],
+            })
+            if item.role == "footnote":
+                footnotes_out.append(bdict)
+            elif item.role == "caption":
+                captions_out.append(bdict)
+            elif item.role == "display_formula":
+                formulas_out.append(bdict)
+
+            if item.health_status == "corrupted":
+                md_parts.append(
+                    f"> [!WARNING] Unreliable region `{item.block_id}` on p.{item.page} "
+                    f"(`font_encoding_corrupted`, bbox={tuple(bdict['bbox'])}): {item.health_detail}."
+                )
+            elif item.role in ("title", "heading"):
+                lvl = 1 if item.role == "title" else min(4, max(1, len(item.section_path)))
+                clean_heading = re.sub(r"\s+", " ", item.text).strip()
+                md_parts.append(f"{'#' * lvl} {clean_heading}")
+            elif item.role == "footnote":
+                md_parts.append(f"> [Footnote | p.{item.page} | {item.block_id}] {item.text.strip()}")
+            elif item.role == "display_formula":
+                md_parts.append(f"$$\n{item.text.strip()}\n$$\n<!-- p.{item.page} | {item.block_id} | complex_formula_layout_uncertain -->")
+            else:
+                md_parts.append(item.text.strip())
+
+        for alert in page_alerts:
+            md_parts.append(
+                f"> [!WARNING] Unreliable region `{alert['block_id']}` on p.{alert['page']} "
+                f"(`{alert['code']}`, bbox={tuple(alert['bbox'])}): {alert['detail']}"
+            )
+        for ores in ocr_by_page.get(pg.page, []):
+            clean_ocr = re.sub(r"\s+", " ", ores.text).strip()
+            md_parts.append(
+                f"> [!NOTE] OCR Shadow (unverified, engine={ores.engine_name}, conf={ores.confidence:.2f}, p.{ores.page}):\n"
+                f"> {clean_ocr}"
+            )
+
+    tables_out: list[dict[str, Any]] = []
+    for pg in ordered_pages:
+        for tbl in stitch_result.page_tables.get(pg.page, ()):
+            st = stitched_by_root.get((pg.page, tbl.table_index))
+            if st is not None:
+                tables_out.append(st.to_dict())
+            else:
+                eff = _effective_column_indices(tbl)
+                hdrs, data_rows, _ = _extract_header_and_data_rows(tbl, eff)
+                tables_out.append({
+                    "table_id": f"p{tbl.page}_t{tbl.table_index}",
+                    "source_pages": [tbl.page],
+                    "physical_anchors": [{
+                        "page": tbl.page,
+                        "physical_page_id": tbl.physical_page_id,
+                        "table_index": tbl.table_index,
+                        "bbox": [round(v, 2) for v in tbl.bbox],
+                    }],
+                    "caption": tbl.caption,
+                    "header_rows": [list(r) for r in hdrs],
+                    "rows": [list(r) for r in data_rows],
+                    "spans": [s.to_dict() for s in tbl.spans],
+                    "extraction_method": tbl.extraction_method,
+                })
+
+    if readability_status == "owner_restricted_opened":
+        unreliable_regions.append({
+            "code": "owner_restricted_opened",
+            "page": 1,
+            "physical_page_id": ordered_pages[0].physical_page_id if ordered_pages else "page:1",
+            "block_id": "document",
+            "bbox": [0.0, 0.0, 1.0, 1.0],
+            "extraction_method": "permission_probe",
+            "confidence": 1.0,
+            "detail": readability_detail or "Owner-restricted PDF authenticated with empty password.",
+        })
+
+    if not ordered_pages or all(not pg.blocks and not pg.raw_text.strip() for pg in ordered_pages):
+        doc_status = "no_verified_findings" if not ocr_results else "partial_with_ocr_shadow"
+    elif unreliable_regions:
+        doc_status = "partial_with_honest_annotations"
+    else:
+        doc_status = "ok"
+
+    markdown_text = "\n\n".join(part for part in md_parts if part.strip())
+    uncertainty_out = [
+        {
+            "code": ur["code"],
+            "page": ur["page"],
+            "physical_page_id": ur["physical_page_id"],
+            "block_id": ur["block_id"],
+            "bbox": ur["bbox"],
+            "reason": ur["detail"],
+        }
+        for ur in unreliable_regions
+    ]
+
+    result: dict[str, Any] = {
+        "case_id": case_id,
+        "status": doc_status,
+        "sources": sources,
+        "uncertainty": uncertainty_out,
+        "unreliable_regions": unreliable_regions,
+        "scan_coverage": dataclasses.asdict(section_index.coverage),
+        "sections": [e.to_dict() for e in section_index.entries],
+        "blocks": all_blocks_out,
+        "tables": tables_out,
+        "stitched_tables": [st.to_dict() for st in stitch_result.stitched_tables],
+        "stitch_decisions": [d.to_dict() for d in stitch_result.decisions],
+        "footnotes": footnotes_out,
+        "captions": captions_out,
+        "formulas": formulas_out,
+        "ocr_shadow": [r.to_dict() for r in ocr_results],
+        "markdown": markdown_text,
+    }
+    return apply_output_contract(result, output_contract)
+
+
+def _extract_contract_fields(output_contract: Any) -> dict[str, Any]:
+    """Extract required field names and type hints from diverse Harbor `output_contract` shapes."""
+    if not output_contract:
+        return {}
+    if isinstance(output_contract, Sequence) and not isinstance(output_contract, (str, bytes)):
+        return {str(k): "any" for k in output_contract}
+    if isinstance(output_contract, Mapping):
+        if "properties" in output_contract and isinstance(output_contract["properties"], Mapping):
+            fields = dict(output_contract["properties"])
+            for req in output_contract.get("required", ()):
+                fields.setdefault(str(req), "any")
+            return fields
+        fields = {str(k): v for k, v in output_contract.items() if k not in ("required_fields", "required")}
+        for req in output_contract.get("required_fields", ()) or output_contract.get("required", ()):
+            if isinstance(req, str):
+                fields.setdefault(req, "any")
+        return fields
+    return {}
+
+
+def apply_output_contract(result: dict[str, Any], output_contract: Any) -> dict[str, Any]:
+    """Dynamically ensure every field requested by `output_contract` exists in `result`."""
+    contract_fields = _extract_contract_fields(output_contract)
+    if not contract_fields:
+        return result
+
+    title_cand = next((s["title"] for s in result.get("sections", []) if s.get("kind") == "document_title"), "")
+    if not title_cand and result.get("sections"):
+        title_cand = result["sections"][0].get("title", "")
+
+    alias_map: dict[str, Any] = {
+        "title": title_cand,
+        "content": result.get("markdown", ""),
+        "parsed_markdown": result.get("markdown", ""),
+        "full_text": result.get("markdown", ""),
+        "text": result.get("markdown", ""),
+        "outline": result.get("sections", []),
+        "headings": result.get("sections", []),
+        "references": [b for b in result.get("blocks", []) if "references" in [s.lower() for s in b.get("section_path", [])]],
+        "summary": (
+            f"Parsed {result.get('scan_coverage', {}).get('total_pages', 0)} pages, "
+            f"{len(result.get('sections', []))} sections, {len(result.get('tables', []))} tables, "
+            f"{len(result.get('unreliable_regions', []))} flagged regions."
+        ),
+    }
+
+    for key, spec in contract_fields.items():
+        if key in result:
+            continue
+        if key in alias_map:
+            result[key] = alias_map[key]
+            continue
+        spec_type = spec.get("type") if isinstance(spec, Mapping) else (spec if isinstance(spec, str) else None)
+        if spec_type in ("array", "list"):
+            result[key] = []
+        elif spec_type in ("object", "dict"):
+            result[key] = {}
+        elif spec_type in ("integer", "int"):
+            result[key] = 0
+        elif spec_type in ("number", "float"):
+            result[key] = 0.0
+        elif spec_type in ("boolean", "bool"):
+            result[key] = False
+        else:
+            result[key] = ""
+    return result
+
+
+def parse_pdf_file(
+    pdf_path: Path,
+    *,
+    case_id: str = "",
+    output_contract: Any = None,
+    enable_ocr: bool = True,
+) -> dict[str, Any]:
+    """Parse a PDF file end-to-end with readability guard and honest error reporting."""
+    status, detail = classify_pdf_readability(pdf_path)
+    if status in ("unreadable_pdf", "encrypted_password_required"):
+        result = {
+            "case_id": case_id,
+            "status": status,
+            "sources": [],
+            "uncertainty": [{
+                "code": status,
+                "page": 1,
+                "physical_page_id": "page:1",
+                "block_id": "document",
+                "bbox": [0.0, 0.0, 1.0, 1.0],
+                "reason": detail or status,
+            }],
+            "unreliable_regions": [{
+                "code": status,
+                "page": 1,
+                "physical_page_id": "page:1",
+                "block_id": "document",
+                "bbox": [0.0, 0.0, 1.0, 1.0],
+                "extraction_method": "readability_probe",
+                "confidence": 0.0,
+                "detail": detail or status,
+            }],
+            "scan_coverage": {"total_pages": 0, "scanned_pages": 0, "failed_pages": [1], "corrupted_blocks": 0, "ocr_pages_attempted": 0},
+            "sections": [],
+            "blocks": [],
+            "tables": [],
+            "stitched_tables": [],
+            "stitch_decisions": [],
+            "footnotes": [],
+            "captions": [],
+            "formulas": [],
+            "ocr_shadow": [],
+            "markdown": f"> [!CAUTION] Document cannot be parsed (`{status}`): {detail or status}.",
+        }
+        return apply_output_contract(result, output_contract)
+
+    pages, bookmarks = extract_pdf_pages(pdf_path)
+    ocr_engine: OcrEngine | None = None
+    if enable_ocr:
+        ocr_engine, _ = detect_offline_ocr_engine()
+
+    return run_parsing_pipeline_on_layouts(
+        pages,
+        bookmarks=bookmarks,
+        pdf_path=pdf_path,
+        ocr_engine=ocr_engine,
+        readability_status=status,
+        readability_detail=detail,
+        case_id=case_id,
+        output_contract=output_contract,
+    )
+
+
+def _resolve_pdf_from_case(case_data: Mapping[str, Any], case_path: Path) -> Path:
+    for key in ("pdf_path", "pdf", "input_pdf", "document_path", "file_path", "input_file"):
+        val = case_data.get(key)
+        if isinstance(val, str) and val.strip():
+            p = Path(val)
+            return p if p.is_absolute() else (case_path.parent / p)
+    for list_key in ("files", "attachments", "inputs"):
+        items = case_data.get(list_key)
+        if isinstance(items, Sequence):
+            for item in items:
+                cand = item.get("path") if isinstance(item, Mapping) else (item if isinstance(item, str) else None)
+                if isinstance(cand, str) and cand.lower().endswith(".pdf"):
+                    p = Path(cand)
+                    return p if p.is_absolute() else (case_path.parent / p)
+    raise ValueError(f"Could not locate PDF path inside case file: {case_path}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic Scientific PDF Parser")
+    parser.add_argument("--pdf", type=Path, help="Input PDF file path")
+    parser.add_argument("--case", type=Path, help="Input Harbor case.json path")
+    parser.add_argument("--out", type=Path, help="Output result JSON path")
+    parser.add_argument("--md-out", type=Path, help="Optional Markdown output path")
+    parser.add_argument("--no-ocr", action="store_true", help="Disable selective offline OCR")
+    parser.add_argument("--probe", action="store_true", help="Print environment capability probe JSON and exit")
+    args = parser.parse_args(argv)
+
+    if args.probe:
+        print(json.dumps(probe_environment(), ensure_ascii=False, indent=2))
+        return 0
+    if args.out is None:
+        parser.error("--out is required unless --probe is set.")
+
+    case_id = ""
+    output_contract: Any = None
+    pdf_path = args.pdf
+
+    if args.case is not None:
+        case_data = json.loads(args.case.read_text(encoding="utf-8"))
+        case_id = str(case_data.get("case_id", ""))
+        output_contract = case_data.get("output_contract")
+        if pdf_path is None:
+            pdf_path = _resolve_pdf_from_case(case_data, args.case)
+
+    if pdf_path is None:
+        parser.error("Provide --pdf or --case containing a PDF path.")
+
+    result = parse_pdf_file(
+        pdf_path,
+        case_id=case_id,
+        output_contract=output_contract,
+        enable_ocr=not args.no_ocr,
+    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(str(result.get("markdown", "")), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
