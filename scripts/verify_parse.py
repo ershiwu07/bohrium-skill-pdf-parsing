@@ -309,6 +309,24 @@ def verify_result_payload(
         reqs = execution.get("model_requests", 0)
         if isinstance(reqs, int) and reqs > MAX_MODEL_REQUESTS:
             errors.append(f"model_requests_exceeded:{reqs}_max_{MAX_MODEL_REQUESTS}")
+        if "thresholds_snapshot" in execution:
+            ts = execution.get("thresholds_snapshot")
+            expected_frozen = {
+                "prev_bottom_y_min": 0.68,
+                "next_top_y_max": 0.30,
+                "column_x_iou_min": 0.75,
+                "column_x_containment_min": 0.85,
+                "header_jaccard_min": 0.80,
+                "column_signature_match_min": 0.85,
+                "continuation_row_match_min": 0.80,
+                "high_confidence_score": 8,
+                "low_confidence_min_score": 6,
+                "max_ocr_pages": 8,
+                "max_ocr_regions": 12,
+                "max_model_requests": MAX_MODEL_REQUESTS,
+            }
+            if not isinstance(ts, Mapping) or any(ts.get(k) != v for k, v in expected_frozen.items()):
+                errors.append("frozen_thresholds_drift")
 
     if not md_text and result.get("status") not in ("unreadable_pdf", "encrypted_password_required", "permission_denied", "no_verified_findings"):
         warnings.append("empty_markdown_on_readable_result")

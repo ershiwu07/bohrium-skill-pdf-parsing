@@ -2,7 +2,7 @@
 
 - **赛题 ID**：`product-arena-08-3027d350`（官方规范 `ARMI:2611.000030v16`，评分策略 `llm_judge_topic_markdown`）
 - **公开仓库**：https://github.com/ershiwu07/bohrium-skill-pdf-parsing
-- **当前版本**：v2.2（跨栏邮箱断块、竖排单字戳、去重章节树与密集表分列升级 + 全流程实测验证）
+- **当前版本**：v2.3（移植泛化 FIA 5 项进阶工程能力 + 29 项单测与反例 + 双论文端到端实测验证）
 
 ---
 
@@ -31,15 +31,16 @@
 4. **结构化章节树、图框抑制与三线表优先通道（`build_scientific_section_index`、`extract_booktabs_tables_from_page`、`ScientificTableStitcher`）**：
    - 章节识别拒绝少于 2 个字母/汉字的孤立符号与单字母图注（`A`、`L C`、`?`），并禁用图/表区域及首页标题-正文间作者带的无编号字体聚类回退；
    - `lattice_table` 过滤 `< 2` 列、`< 2` 行、非空稀疏框及中位列宽 `< 16pt` 的 `>= 12` 列微网格热力图，使三线表稳定走 `booktabs_vector` + 数据行 X-投影；支持 `cells` 矩阵、`header_path`、HTML 往返检验与 8 特征/5 守恒跨页+同页跨栏续表拼接。
-5. **三层文本健康路由、HTML 注释锚点与 12 项硬门禁（`assess_text_health`、`verify_parse.py`）**：
-   - 区分 `healthy` / `warning + SUSPECT`（如孤立 `(cid:80)` 需显式写入 `uncertainty`）/ `corrupted + QUARANTINED`（`raw_text = null`），原生块 `confidence = null`；
-   - Markdown 与 `structure.json` 通过 `<!-- block:<id> ... -->` 100% 双向覆盖；内置 `DeadlineBudget`（`600s` 软 / `720s` 硬 / `45s` 预留 + `SKIPPED_BUDGET`）与 `checkpoint.jsonl`。
+5. **三层文本健康路由、安全审计、性能会话与硬门禁（`assess_text_health`、`verify_parse.py`）**：
+   - 区分 `healthy` / `warning + SUSPECT` / `corrupted + QUARANTINED`，并保留 `prompt_injection_suspect` 审计与目录页 `is_toc_page` 防章节污染；
+   - 新增单次打开检测（`_inspect_pdf_document_once`）、可复用 OCR 渲染句柄（`PdfRenderSession`）、半有线表恢复（`_extract_unruled_rows_below_header`）、16,384-token 分块预算规划（`build_token_budget_plan`）、冻结阈值漂移校验（`FROZEN_THRESHOLDS` / `frozen_thresholds_drift`）及主列语义/顺序核验（`key_column_alignment_matches`）；
+   - Markdown 与 `structure.json` 通过 `<!-- block:<id> ... -->` 100% 双向覆盖；内置 `DeadlineBudget` 与 `checkpoint.jsonl`。
 
 ---
 
 ## 三、好效果（v2.1 实测结果与适用边界）
 
-1. **自动化单元测试（`pytest -v`）**：**24 passed**（0 failed / 0 skipped），覆盖 v2/v2.1 全部契约与反例及 v2.2 新增的跨越式作者邮箱断块与窄居中标题、竖排单字符时间戳过滤、同页书签去重及密集数字列拆分/指数粘连测试。
+1. **自动化单元测试（`pytest -v`）**：**29 passed**（0 failed / 0 skipped），覆盖 v2–v2.2 全部契约与反例及 v2.3 新增的 `pypdf` 单次打开检查、半有线表恢复与方框正文反例、目录页隔离与 `Contents` 正文反例、指令注入审计与超限分块预算、`FROZEN_THRESHOLDS` 防漂移与主列语义冲突拦截。
 2. **提交包预检（`verify_parse.py --preflight .`）**：纯文本 UTF-8、无二进制/PDF/符号链接，文件数与体积均大幅低于 Harbor 限制。
 3. **故障注入与阅读顺序消融（`evaluate_parsing.py --run-offline-bench`）**：
    - `A01–A11`：**11 / 11 全部通过**（`ok: true`）；

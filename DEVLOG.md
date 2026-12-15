@@ -1,5 +1,14 @@
 # DEVLOG — 赛题一：科研 PDF 文档解析 Skill
 
+## 2026-12-15｜v2.3：移植并科研泛化原 FIA 5 项进阶工程能力
+- 从 `backend/app/report/`（`pdf_cache.py` / `document.py` / `table_stitch.py`）移植并科研泛化 5 项通用机制（零财报硬编码）：
+  1. **单次打开与共享渲染会话**：新增 `_inspect_pdf_document_once`（单次 `pypdf.PdfReader` 打开同时完成双轴预检、`/ToUnicode` 字体风险与书签抽取，实测 `open_calls == 1`）与线程安全 `PdfRenderSession`（OCR 多区域渲染复用同一 `pypdfium2` 句柄，且带 `_ACTIVE_HUNG_THREAD` 防死锁守卫）；
+  2. **半有线表恢复（`semi_ruled_table`）**：新增 `_extract_unruled_rows_below_header`，当 `find_tables()` 遇到单行带框多列表头时沿列 Voronoi 区域向下恢复无框数据行并在段落/标题边界处安全终止（带单行方框正文呼应块反例保护）；
+  3. **目录页识别与排除（`is_toc_page`）**：识别中英文目录页与点线引导条目，输出单条 `toc` 记录而不污染正文章节树与 `section_path`；
+  4. **外部指令注入审计与 Token 分块预算**：新增 `_PROMPT_INJECTION_RE` / `detect_prompt_injection_blocks`（写入 `prompt_injection_suspect` 审计并保持原文原样输出），以及 `estimate_tokens` / `build_token_budget_plan`（沿 `<!-- block:` 锚点按 Harbor `16,384` 上限安全分块，`allow_heuristic=False` 诚实返回不可用）；
+  5. **冻结阈值防漂移与主列对齐门禁**：新增 `FROZEN_THRESHOLDS`、`thresholds_match_frozen`、`verify_parse.py` `frozen_thresholds_drift` 校验、`key_column_alignment_matches` 与第 0 列数据类型冲突硬截断。
+- 新增 5 组单元测试与反例，`pytest -v` 扩至 **29 passed**；两篇公开论文端到端评估耗时进一步下降且全部零回归。
+
 ## 2026-12-14｜v2.2：跨栏邮箱断块、竖排单字戳、编号去重与密集数字分列
 - 新增 4 项跨版式共性修复（[parse_scientific_pdf.py](scripts/parse_scientific_pdf.py)）：
   1. `_pdfplumber_extract_words_adaptive` 透传 `upright` 标志并由 `WordBox.rotation` → `TextLine.rotation` → `TextBlock.rotation` 传递，自动识别并过滤 `A`/`2`/`]` 等竖排单字符 arXiv 侧边戳（禁止竖排与正立文本跨行粘连）；

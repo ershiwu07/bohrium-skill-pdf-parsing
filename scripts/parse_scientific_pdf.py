@@ -37,6 +37,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from types import TracebackType
 
 BBox = tuple[float, float, float, float]
 
@@ -101,6 +102,28 @@ DEFAULT_SOFT_DEADLINE_SECONDS = 600.0
 DEFAULT_HARD_DEADLINE_SECONDS = 720.0
 FINAL_RESERVE_SECONDS = 45.0
 MAX_MODEL_REQUESTS = 4
+
+FROZEN_THRESHOLDS: dict[str, Any] = {
+    "prev_bottom_y_min": PREV_BOTTOM_Y_MIN,
+    "next_top_y_max": NEXT_TOP_Y_MAX,
+    "column_x_iou_min": COLUMN_X_IOU_MIN,
+    "column_x_containment_min": COLUMN_X_CONTAINMENT_MIN,
+    "header_jaccard_min": HEADER_JACCARD_MIN,
+    "column_signature_match_min": COLUMN_SIGNATURE_MATCH_MIN,
+    "continuation_row_match_min": CONTINUATION_ROW_MATCH_MIN,
+    "high_confidence_score": HIGH_CONFIDENCE_SCORE,
+    "low_confidence_min_score": LOW_CONFIDENCE_MIN_SCORE,
+    "max_ocr_pages": MAX_OCR_PAGES,
+    "max_ocr_regions": MAX_OCR_REGIONS,
+    "max_model_requests": MAX_MODEL_REQUESTS,
+}
+
+
+def thresholds_match_frozen(raw_thresholds: Mapping[str, Any]) -> bool:
+    """Return True iff every frozen calibration threshold matches `FROZEN_THRESHOLDS`."""
+    return isinstance(raw_thresholds, Mapping) and all(
+        raw_thresholds.get(k) == v for k, v in FROZEN_THRESHOLDS.items()
+    )
 
 _SINGLE_WORKER_LOCK = threading.Lock()
 _ACTIVE_HUNG_THREAD: threading.Thread | None = None
@@ -242,6 +265,17 @@ _UNNUMBERED_SECTION_KEYWORDS = frozenset({
 })
 _EQUATION_NUM_RE = re.compile(r"(?:\(\s*\d+(?:\.\d+)*\s*\)|\[\s*\d+(?:\.\d+)*\s*\])\s*$")
 _MATH_CHAR_RE = re.compile(r"[=+\-−×÷±≤≥≈≠∈∉⊂⊆∪∩∑∏∫∂∇√∞α-ωΑ-Ωℝℕℤ]")
+_TOC_HEADER_RE = re.compile(r"^\s*(?:table\s+of\s+contents|contents|目\s*录)\s*$", re.IGNORECASE)
+_TOC_LINE_RE = re.compile(
+    r"(?:\.{3,}|…{2,}|·{3,})\s*[ivxlcdm\d]{1,5}\s*$|"
+    r"^\s*(?:\d+(?:\.\d+){0,3}|[IVX]{1,5}\.|[A-Z]\.|第[一二三四五六七八九十]+章)\s+\S.{2,80}\s{2,}\d{1,4}\s*$",
+    re.IGNORECASE,
+)
+_PROMPT_INJECTION_RE = re.compile(
+    r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior)\s+instructions|"
+    r"system\s*prompt|忽略(?:以上|之前|前述)(?:所有)?指令|无视(?:审核|解析|上述)规则|改写为通过|直接输出通过",
+    re.IGNORECASE,
+)
 _SUBSCRIPT_MAP = str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
 _SUPERSCRIPT_MAP = str.maketrans("0123456789+-=()in", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁱⁿ")
 
@@ -1695,6 +1729,92 @@ def extract_booktabs_tables_from_page(
     return tuple(snapshots)
 
 
+def _extract_unruled_rows_below_header(
+    page_words: Sequence[WordBox],
+    header_bbox: BBox,
+    col_boxes: Sequence[BBox],
+    bottom_limit: float,
+    *,
+    page_height: float,
+) -> tuple[tuple[tuple[str, ...], ...], tuple[tuple[BBox | None, ...], ...], float]:
+    """Recover unruled data rows aligned under a boxed multi-column table header (semi-ruled tables)."""
+    if not page_words or len(col_boxes) < 2 or bottom_limit <= header_bbox[3]:
+        return (), (), header_bbox[3]
+
+    n_cols = len(col_boxes)
+    hx0, _, hx1, hy1 = header_bbox
+    cand_words = [
+        wb for wb in page_words
+        if wb.bbox[1] >= hy1 - 1.5
+        and wb.bbox[3] <= bottom_limit + 1.0
+        and wb.bbox[0] >= hx0 - 10.0
+        and wb.bbox[2] <= hx1 + 10.0
+        and abs(wb.rotation) not in (90, 270)
+    ]
+    vis_lines = _cluster_words_into_lines(cand_words)
+    if not vis_lines:
+        return (), (), hy1
+
+    line_heights = [max(4.0, max(w.bbox[3] for w in ln) - min(w.bbox[1] for w in ln)) for ln in vis_lines]
+    med_lh = statistics.median(line_heights) if line_heights else 10.0
+
+    territories: list[tuple[float, float]] = []
+    for c_idx in range(n_cols):
+        left_b = hx0 - 8.0 if c_idx == 0 else (col_boxes[c_idx - 1][2] + col_boxes[c_idx][0]) / 2.0
+        right_b = hx1 + 8.0 if c_idx == n_cols - 1 else (col_boxes[c_idx][2] + col_boxes[c_idx + 1][0]) / 2.0
+        territories.append((left_b, right_b))
+
+    rows_out: list[tuple[str, ...]] = []
+    boxes_out: list[tuple[BBox | None, ...]] = []
+    prev_y1 = hy1
+    max_y1 = hy1
+
+    for ln in vis_lines:
+        ly0 = min(w.bbox[1] for w in ln)
+        ly1 = max(w.bbox[3] for w in ln)
+        if (ly0 - prev_y1) > max(26.0, 2.4 * med_lh):
+            break
+        line_txt = " ".join(w.text for w in ln).strip()
+        if not line_txt:
+            continue
+        if _CAPTION_RE.match(line_txt) or _ARABIC_HEADING_RE.match(line_txt):
+            break
+        frags = _merge_line_words_to_fragments(ln)
+        if len(frags) == 1 and len(line_txt) >= 60 and (frags[0].bbox[2] - frags[0].bbox[0]) >= 0.70 * max(1.0, hx1 - hx0):
+            # Continuous narrative paragraph bridging columns terminates the table
+            break
+
+        row_vals = [""] * n_cols
+        row_bxs: list[BBox | None] = [None] * n_cols
+        for frag in frags:
+            fx0, fy0, fx1, fy1 = frag.bbox
+            fc = (fx0 + fx1) / 2.0
+            target_col = next(
+                (idx for idx, (lb, rb) in enumerate(territories) if lb <= fc <= rb),
+                min(range(n_cols), key=lambda idx: abs(fc - (col_boxes[idx][0] + col_boxes[idx][2]) / 2.0)),
+            )
+            row_vals[target_col] = f"{row_vals[target_col]} {frag.text}".strip() if row_vals[target_col] else frag.text
+            prev_b = row_bxs[target_col]
+            row_bxs[target_col] = (
+                frag.bbox if prev_b is None
+                else (min(prev_b[0], fx0), min(prev_b[1], fy0), max(prev_b[2], fx1), max(prev_b[3], fy1))
+            )
+
+        non_empty_cols = sum(1 for v in row_vals if clean_cell(v))
+        if non_empty_cols < 2 and len(rows_out) == 0:
+            # Avoid turning plain prose lines under a single-row callout box into a false table
+            break
+        if non_empty_cols >= 1:
+            rows_out.append(tuple(row_vals))
+            boxes_out.append(tuple(row_bxs))
+            prev_y1 = ly1
+            max_y1 = ly1
+
+    if sum(1 for r in rows_out if sum(1 for c in r if clean_cell(c)) >= 2) < 1:
+        return (), (), hy1
+    return tuple(rows_out), tuple(boxes_out), min(page_height, max_y1 + 2.0)
+
+
 # ---------------------------------------------------------------------------
 # Module 5: Font Clustering & Multi-Style Scientific Section Tree
 # ---------------------------------------------------------------------------
@@ -1854,6 +1974,26 @@ def _block_inside_any_box(block_bbox: BBox, boxes: Sequence[BBox], *, min_cov: f
     return False
 
 
+def is_toc_page(text: str) -> bool:
+    """Return True when a physical page is predominantly a Table of Contents page."""
+    if not text or not text.strip():
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    has_toc_hdr = any(_TOC_HEADER_RE.match(ln) for ln in lines[:4])
+    toc_hits = sum(1 for ln in lines if _TOC_LINE_RE.search(ln))
+    if toc_hits >= 4:
+        return True
+    if has_toc_hdr:
+        page_num_tail_hits = sum(
+            1 for ln in lines
+            if _TOC_LINE_RE.search(ln) or bool(re.search(r"\S\s+(?:\d{1,4}|[ivxlcdm]{1,6})\s*$", ln, re.IGNORECASE))
+        )
+        return page_num_tail_hits >= 2
+    return False
+
+
 def build_scientific_section_index(
     ordered_pages: Sequence[PageLayout],
     *,
@@ -1883,6 +2023,19 @@ def build_scientific_section_index(
     for pg in ordered_pages:
         h = pg.height or 1.0
         fig_tbl_boxes: list[BBox] = [im.bbox for im in pg.images] + [tb.bbox for tb in pg.tables]
+        pg_combined_text = pg.raw_text or "\n".join(b.text for b in pg.blocks if b.role not in ("running_header", "running_footer"))
+        if is_toc_page(pg_combined_text):
+            raw_entries.append((pg.page, 1, "Table of Contents", "toc", "toc_page_detector", "Table of Contents", None))
+            updated_pages.append(
+                dataclasses.replace(
+                    pg,
+                    blocks=tuple(
+                        dataclasses.replace(b, section_path=tuple(t for _, t in active_stack))
+                        for b in pg.blocks
+                    ),
+                )
+            )
+            continue
         new_blocks: list[TextBlock] = []
         for blk in pg.blocks:
             is_first_top = pg.page == 1 and (blk.bbox[1] / h) <= 0.35
@@ -3185,9 +3338,13 @@ class ScientificTableStitcher:
             f5_detail = "no_inheritable_header"
         f5 = FeatureScore("header_semantics", f5_pass, 1 if f5_pass else 0, header_jacc, HEADER_JACCARD_MIN, f5_detail)
 
-        # F6: Column basis signature (data types & units)
+        # F6: Column basis signature (data types & units) + key-column dtype compatibility
         prev_dtypes = _infer_column_data_types(prev_data_rows, n_prev)
         next_dtypes = _infer_column_data_types(next_data_rows, n_next)
+        if f4_pass and n_prev > 0 and prev_dtypes[0] != "empty" and next_dtypes[0] != "empty":
+            if not _compatible_col_types(prev_dtypes[0], next_dtypes[0]):
+                hard_cutoffs.append(f"key_column_semantic_mismatch:{prev_dtypes[0]}_vs_{next_dtypes[0]}")
+                no_col_conflict = False
         col_sig_rate = 0.0
         if f4_pass and n_prev > 0:
             can_inherit = (not has_next_h) and f5_pass
@@ -3566,6 +3723,36 @@ class ScientificTableStitcher:
         }
 
 
+def key_column_alignment_matches(
+    decision: PairStitchDecision,
+    expected_key_cols: Sequence[str],
+) -> bool:
+    """Verify expected key column headers appear in exact order on BOTH prev_header and next_header."""
+    if not expected_key_cols or not decision.column_map:
+        return False
+    prev_headers = [normalize_text(cm.prev_header) for cm in decision.column_map]
+    next_headers = [normalize_text(cm.next_header) for cm in decision.column_map]
+    expected_norm = [normalize_text(h) for h in expected_key_cols if normalize_text(h)]
+    if not expected_norm:
+        return False
+    cursor = 0
+    for exp in expected_norm:
+        found = False
+        while cursor < len(prev_headers):
+            p_h = prev_headers[cursor]
+            n_h = next_headers[cursor]
+            prev_match = bool(p_h and (exp in p_h or p_h in exp))
+            next_match = bool(n_h and (exp in n_h or n_h in exp))
+            if prev_match and next_match:
+                found = True
+                cursor += 1
+                break
+            cursor += 1
+        if not found:
+            return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Module 7: Selective OCR Protocol (Budgeted, Isolated, Crop-Capable)
 # ---------------------------------------------------------------------------
@@ -3658,30 +3845,77 @@ class UnavailableOcrEngine:
         )
 
 
-def _render_pdf_region_pil(path: Path, page: int, *, dpi: int, region_bbox: BBox | None = None) -> Any:
-    import pypdfium2 as pdfium  # type: ignore[import-not-found]
-    pdf_doc = pdfium.PdfDocument(str(path))
-    try:
-        if page < 1 or page > len(pdf_doc):
-            raise IndexError(f"page_out_of_range:{page}")
-        pdf_page = pdf_doc[page - 1]
-        pw, ph = pdf_page.get_size()
-        scale = dpi / 72.0
-        pil_img = pdf_page.render(scale=scale).to_pil()
-        if region_bbox is not None and pw > 0 and ph > 0:
-            iw, ih = pil_img.size
-            x0, y0, x1, y1 = region_bbox
-            crop_box = (
-                max(0, int((x0 / pw) * iw)),
-                max(0, int((y0 / ph) * ih)),
-                min(iw, int((x1 / pw) * iw)),
-                min(ih, int((y1 / ph) * ih)),
-            )
-            if crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]:
-                pil_img = pil_img.crop(crop_box)
-        return pil_img
-    finally:
-        pdf_doc.close()
+class PdfRenderSession:
+    """Thread-safe context manager caching a single pypdfium2 PdfDocument across multi-region OCR crops."""
+
+    def __init__(self, path: Path, pdf_doc: Any) -> None:
+        self.path = path
+        self._doc: Any = pdf_doc
+        self._lock = threading.RLock()
+        self._closed = False
+
+    @classmethod
+    def open(cls, path: Path) -> PdfRenderSession:
+        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+        return cls(path, pdfium.PdfDocument(str(path)))
+
+    def __enter__(self) -> PdfRenderSession:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            doc = self._doc
+            self._doc = None
+            if doc is not None:
+                doc.close()
+
+    def render_region(self, page: int, *, dpi: int, region_bbox: BBox | None = None) -> Any:
+        with self._lock:
+            if self._closed or self._doc is None:
+                raise RuntimeError(f"PdfRenderSession for {self.path} is closed")
+            if page < 1 or page > len(self._doc):
+                raise IndexError(f"page_out_of_range:{page}")
+            pdf_page = self._doc[page - 1]
+            pw, ph = pdf_page.get_size()
+            scale = dpi / 72.0
+            pil_img = pdf_page.render(scale=scale).to_pil()
+            if region_bbox is not None and pw > 0 and ph > 0:
+                iw, ih = pil_img.size
+                x0, y0, x1, y1 = region_bbox
+                crop_box = (
+                    max(0, int((x0 / pw) * iw)),
+                    max(0, int((y0 / ph) * ih)),
+                    min(iw, int((x1 / pw) * iw)),
+                    min(ih, int((y1 / ph) * ih)),
+                )
+                if crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]:
+                    pil_img = pil_img.crop(crop_box)
+            return pil_img
+
+
+def _render_pdf_region_pil(
+    path: Path,
+    page: int,
+    *,
+    dpi: int,
+    region_bbox: BBox | None = None,
+    render_session: PdfRenderSession | None = None,
+) -> Any:
+    if render_session is not None:
+        return render_session.render_region(page, dpi=dpi, region_bbox=region_bbox)
+    with PdfRenderSession.open(path) as sess:
+        return sess.render_region(page, dpi=dpi, region_bbox=region_bbox)
 
 
 def _map_ocr_px_bbox_to_page(
@@ -3702,6 +3936,7 @@ def _map_ocr_px_bbox_to_page(
 
 class TesseractOcrEngine:
     name: str = "tesseract_cli"
+    _supports_render_session: bool = True
 
     def __init__(self, binary_path: str | Path | None = None, *, lang: str = "chi_sim+eng", dpi: int = 200) -> None:
         self._binary = str(binary_path) if binary_path is not None else shutil.which("tesseract")
@@ -3711,12 +3946,20 @@ class TesseractOcrEngine:
     def is_available(self) -> bool:
         return bool(self._binary and Path(self._binary).is_file()) and bool(importlib.util.find_spec("pypdfium2"))
 
-    def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: BBox | None = None) -> OcrPage:
+    def recognize(
+        self,
+        path: Path,
+        page: int,
+        *,
+        timeout_seconds: float,
+        region_bbox: BBox | None = None,
+        render_session: PdfRenderSession | None = None,
+    ) -> OcrPage:
         started = time.perf_counter()
         if not self.is_available() or not self._binary:
             return OcrPage(page=page, text="", failure_reason="ocr_engine_unavailable", engine_name=self.name, region_bbox=region_bbox)
         try:
-            pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox)
+            pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox, render_session=render_session)
         except Exception as exc:
             return OcrPage(page=page, text="", failure_reason=f"ocr_render_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
 
@@ -3767,6 +4010,7 @@ class TesseractOcrEngine:
 
 class RapidOcrEngine:
     name: str = "rapidocr_onnxruntime"
+    _supports_render_session: bool = True
 
     def __init__(self, *, dpi: int = 200) -> None:
         self._dpi = dpi
@@ -3775,7 +4019,15 @@ class RapidOcrEngine:
     def is_available(self) -> bool:
         return bool(importlib.util.find_spec("rapidocr_onnxruntime")) and bool(importlib.util.find_spec("pypdfium2"))
 
-    def recognize(self, path: Path, page: int, *, timeout_seconds: float, region_bbox: BBox | None = None) -> OcrPage:
+    def recognize(
+        self,
+        path: Path,
+        page: int,
+        *,
+        timeout_seconds: float,
+        region_bbox: BBox | None = None,
+        render_session: PdfRenderSession | None = None,
+    ) -> OcrPage:
         started = time.perf_counter()
         if not self.is_available():
             return OcrPage(page=page, text="", failure_reason="ocr_engine_unavailable", engine_name=self.name, region_bbox=region_bbox)
@@ -3784,7 +4036,7 @@ class RapidOcrEngine:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
             if self._runner is None:
                 self._runner = RapidOCR()
-            pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox)
+            pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox, render_session=render_session)
             result, _ = self._runner(np.asarray(pil_img))
         except Exception as exc:
             return OcrPage(page=page, text="", failure_reason=f"ocr_execution_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
@@ -3845,67 +4097,80 @@ def run_selective_ocr_shadow(
     results: list[OcrPage] = []
     page_budget_used: set[int] = set()
     region_count = 0
-    with _SINGLE_WORKER_LOCK:
-        for page_num, bbox in deduped:
-            if bbox is None:
-                if page_num not in page_budget_used and len(page_budget_used) >= MAX_OCR_PAGES:
-                    continue
-                page_budget_used.add(page_num)
-            else:
-                if region_count >= MAX_OCR_REGIONS:
-                    continue
-                region_count += 1
-
-            if budget is not None and not budget.can_afford_ocr():
-                results.append(
-                    OcrPage(
-                        page=page_num,
-                        text="",
-                        failure_reason="SKIPPED_BUDGET",
-                        engine_name=engine.name,
-                        physical_page_id=f"pdf-page-{page_num:06d}",
-                        region_bbox=bbox,
-                        adapter_invoked=False,
-                    )
-                )
-                continue
-
-            if _ACTIVE_HUNG_THREAD is not None and _ACTIVE_HUNG_THREAD.is_alive():
-                results.append(OcrPage(page=page_num, text="", failure_reason="ocr_worker_busy_after_timeout", engine_name=engine.name, region_bbox=bbox))
-                continue
-            _ACTIVE_HUNG_THREAD = None
-            holder: dict[str, Any] = {"res": None, "err": None}
-            done = threading.Event()
-            eff_timeout = min(timeout_seconds, max(0.2, budget.remaining_hard() - budget.final_reserve_seconds)) if budget else timeout_seconds
-
-            def _worker() -> None:
-                try:
-                    holder["res"] = engine.recognize(path, page_num, timeout_seconds=eff_timeout, region_bbox=bbox)
-                except BaseException as exc:  # noqa: BLE001
-                    holder["err"] = exc
-                finally:
-                    done.set()
-
-            t0 = time.monotonic()
-            th = threading.Thread(target=_worker, name=f"sci-ocr-p{page_num}", daemon=True)
-            th.start()
-            finished = done.wait(timeout=eff_timeout)
-            elapsed_s = time.monotonic() - t0
-            if budget is not None:
-                budget.ocr_cost_history_sec.append(elapsed_s)
-
-            if not finished:
-                if th.is_alive():
-                    _ACTIVE_HUNG_THREAD = th
-                results.append(OcrPage(page=page_num, text="", failure_reason="ocr_timeout", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
-            elif holder["err"] is not None:
-                results.append(OcrPage(page=page_num, text="", failure_reason=f"ocr_error:{type(holder['err']).__name__}", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
-            elif isinstance(holder["res"], OcrPage):
-                res = holder["res"]
-                if res.page != page_num:
-                    results.append(OcrPage(page=page_num, text="", failure_reason="ocr_page_mismatch", engine_name=res.engine_name, region_bbox=bbox, adapter_invoked=True))
+    render_sess: PdfRenderSession | None = None
+    if getattr(engine, "_supports_render_session", False) and importlib.util.find_spec("pypdfium2"):
+        try:
+            render_sess = PdfRenderSession.open(path)
+        except Exception:
+            render_sess = None
+    try:
+        with _SINGLE_WORKER_LOCK:
+            for page_num, bbox in deduped:
+                if bbox is None:
+                    if page_num not in page_budget_used and len(page_budget_used) >= MAX_OCR_PAGES:
+                        continue
+                    page_budget_used.add(page_num)
                 else:
-                    results.append(dataclasses.replace(res, promoted_to_verified=False, adapter_invoked=True))
+                    if region_count >= MAX_OCR_REGIONS:
+                        continue
+                    region_count += 1
+
+                if budget is not None and not budget.can_afford_ocr():
+                    results.append(
+                        OcrPage(
+                            page=page_num,
+                            text="",
+                            failure_reason="SKIPPED_BUDGET",
+                            engine_name=engine.name,
+                            physical_page_id=f"pdf-page-{page_num:06d}",
+                            region_bbox=bbox,
+                            adapter_invoked=False,
+                        )
+                    )
+                    continue
+
+                if _ACTIVE_HUNG_THREAD is not None and _ACTIVE_HUNG_THREAD.is_alive():
+                    results.append(OcrPage(page=page_num, text="", failure_reason="ocr_worker_busy_after_timeout", engine_name=engine.name, region_bbox=bbox))
+                    continue
+                _ACTIVE_HUNG_THREAD = None
+                holder: dict[str, Any] = {"res": None, "err": None}
+                done = threading.Event()
+                eff_timeout = min(timeout_seconds, max(0.2, budget.remaining_hard() - budget.final_reserve_seconds)) if budget else timeout_seconds
+
+                def _worker() -> None:
+                    try:
+                        if render_sess is not None and getattr(engine, "_supports_render_session", False):
+                            holder["res"] = engine.recognize(path, page_num, timeout_seconds=eff_timeout, region_bbox=bbox, render_session=render_sess)  # type: ignore[call-arg]
+                        else:
+                            holder["res"] = engine.recognize(path, page_num, timeout_seconds=eff_timeout, region_bbox=bbox)
+                    except BaseException as exc:  # noqa: BLE001
+                        holder["err"] = exc
+                    finally:
+                        done.set()
+
+                t0 = time.monotonic()
+                th = threading.Thread(target=_worker, name=f"sci-ocr-p{page_num}", daemon=True)
+                th.start()
+                finished = done.wait(timeout=eff_timeout)
+                elapsed_s = time.monotonic() - t0
+                if budget is not None:
+                    budget.ocr_cost_history_sec.append(elapsed_s)
+
+                if not finished:
+                    if th.is_alive():
+                        _ACTIVE_HUNG_THREAD = th
+                    results.append(OcrPage(page=page_num, text="", failure_reason="ocr_timeout", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
+                elif holder["err"] is not None:
+                    results.append(OcrPage(page=page_num, text="", failure_reason=f"ocr_error:{type(holder['err']).__name__}", engine_name=engine.name, region_bbox=bbox, adapter_invoked=True))
+                elif isinstance(holder["res"], OcrPage):
+                    res = holder["res"]
+                    if res.page != page_num:
+                        results.append(OcrPage(page=page_num, text="", failure_reason="ocr_page_mismatch", engine_name=res.engine_name, region_bbox=bbox, adapter_invoked=True))
+                    else:
+                        results.append(dataclasses.replace(res, promoted_to_verified=False, adapter_invoked=True))
+    finally:
+        if render_sess is not None and (_ACTIVE_HUNG_THREAD is None or not _ACTIVE_HUNG_THREAD.is_alive()):
+            render_sess.close()
     return tuple(results)
 
 
@@ -3947,18 +4212,70 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
-    """Two-axis PDF preflight: auth/password state + extract/render permissions + SHA-256."""
+def _extract_reader_font_risks(reader: Any) -> dict[int, float]:
+    risks: dict[int, float] = {}
+    for idx, page in enumerate(reader.pages, 1):
+        res = page.get("/Resources")
+        if not res or "/Font" not in res:
+            risks[idx] = 0.0
+            continue
+        font_dict = res["/Font"].get_object()
+        page_risk = 0.0
+        for fref in font_dict.values():
+            fobj = fref.get_object()
+            subtype = str(fobj.get("/Subtype", ""))
+            base_font = str(fobj.get("/BaseFont", "")).lower()
+            has_tounicode = "/ToUnicode" in fobj
+            has_std_enc = str(fobj.get("/Encoding", "")) in ("/WinAnsiEncoding", "/MacRomanEncoding", "/StandardEncoding")
+            if any(tok in base_font for tok in ("symbol", "mtextra", "wingdings", "zapfdingbats")):
+                page_risk = max(page_risk, 0.55 if not has_tounicode else 0.15)
+            elif subtype == "/Type3" and not has_tounicode:
+                page_risk = max(page_risk, 0.60)
+            elif not has_tounicode and not has_std_enc and subtype == "/Type0":
+                page_risk = max(page_risk, 0.45)
+            elif not has_tounicode:
+                page_risk = max(page_risk, 0.20)
+        risks[idx] = page_risk
+    return risks
+
+
+def _extract_reader_bookmarks(reader: Any) -> tuple[tuple[str, int, int], ...]:
+    bookmarks: list[tuple[str, int, int]] = []
+    outline = getattr(reader, "outline", None)
+    if outline:
+        def _walk(items: Any, level: int) -> None:
+            for it in items:
+                if isinstance(it, list):
+                    _walk(it, level + 1)
+                else:
+                    t = getattr(it, "title", None)
+                    if t:
+                        try:
+                            pg = reader.get_destination_page_number(it)
+                            if pg is not None and pg >= 0:
+                                bookmarks.append((str(t).strip(), int(pg) + 1, level))
+                        except Exception:
+                            pass
+        _walk(outline, 1)
+    return tuple(bookmarks)
+
+
+def _inspect_pdf_document_once(
+    path: Path | str,
+    *,
+    password: str = "",
+) -> tuple[PreflightReport, dict[int, float], tuple[tuple[str, int, int], ...]]:
+    """Open PDF once (via pypdf when available) to return PreflightReport, per-page font_risks, and bookmarks."""
     path = Path(path)
     if not path.is_file():
-        return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", "", 0, "file_not_found")
+        return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", "", 0, "file_not_found"), {}, ()
     sha = _file_sha256(path)
     try:
         header = path.read_bytes()[:1024]
         if b"%PDF-" not in header:
-            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "missing_pdf_header")
+            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "missing_pdf_header"), {}, ()
     except OSError as exc:
-        return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"io_error:{type(exc).__name__}")
+        return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"io_error:{type(exc).__name__}"), {}, ()
 
     if importlib.util.find_spec("pypdf"):
         try:
@@ -3968,23 +4285,25 @@ def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
             if not reader.is_encrypted:
                 n_pages = len(reader.pages)
                 if n_pages == 0:
-                    return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages")
-                return PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages)
+                    return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages"), {}, ()
+                pf = PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages)
+                return pf, _extract_reader_font_risks(reader), _extract_reader_bookmarks(reader)
 
             try:
                 pt = reader.decrypt(password)
             except NotImplementedError:
-                return PreflightReport("UNSUPPORTED_ENCRYPTION", "DENIED", "DENIED", "encrypted_password_required", sha, 0, "unsupported_encryption")
+                return PreflightReport("UNSUPPORTED_ENCRYPTION", "DENIED", "DENIED", "encrypted_password_required", sha, 0, "unsupported_encryption"), {}, ()
             except Exception:
-                return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "decrypt_corrupt")
+                return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "decrypt_corrupt"), {}, ()
 
             if int(pt) == int(PasswordType.NOT_DECRYPTED):
                 auth = "PASSWORD_REQUIRED" if not password else "PASSWORD_INVALID"
-                return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower())
+                return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower()), {}, ()
 
             n_pages = len(reader.pages)
             if int(pt) == int(PasswordType.OWNER_PASSWORD):
-                return PreflightReport("UNLOCKED_OWNER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages, "unlocked_owner_password")
+                pf = PreflightReport("UNLOCKED_OWNER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages, "unlocked_owner_password")
+                return pf, _extract_reader_font_risks(reader), _extract_reader_bookmarks(reader)
 
             uap = int(getattr(reader, "user_access_permissions", 0))
             extract_ok = bool(uap & int(UAP.EXTRACT)) or bool(uap & int(UAP.EXTRACT_TEXT_AND_GRAPHICS))
@@ -3993,10 +4312,11 @@ def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
             render_perm: Literal["ALLOWED", "DENIED", "UNKNOWN"] = "ALLOWED" if render_ok else "DENIED"
             auth_st = "UNLOCKED_USER_PASSWORD" if password else "UNLOCKED_EMPTY_USER_PASSWORD"
             if not extract_ok:
-                return PreflightReport(auth_st, extract_perm, render_perm, "permission_denied", sha, n_pages, "extract_permission_denied")
-            return PreflightReport(auth_st, extract_perm, render_perm, "owner_restricted_opened", sha, n_pages, "empty_password_authenticated")
+                return PreflightReport(auth_st, extract_perm, render_perm, "permission_denied", sha, n_pages, "extract_permission_denied"), {}, ()
+            pf = PreflightReport(auth_st, extract_perm, render_perm, "owner_restricted_opened", sha, n_pages, "empty_password_authenticated")
+            return pf, _extract_reader_font_risks(reader), _extract_reader_bookmarks(reader)
         except Exception as exc:
-            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"pypdf_open_failed:{type(exc).__name__}")
+            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"pypdf_open_failed:{type(exc).__name__}"), {}, ()
 
     if importlib.util.find_spec("fitz"):
         try:
@@ -4007,23 +4327,29 @@ def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
                 if doc.needs_pass:
                     if not doc.authenticate(password):
                         auth = "PASSWORD_REQUIRED" if not password else "PASSWORD_INVALID"
-                        return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower())
+                        return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower()), {}, ()
                     perms = int(getattr(doc, "permissions", -1))
                     extract_ok = bool(perms & int(getattr(fitz, "PDF_PERM_COPY", 16))) if perms >= 0 else True
                     if not extract_ok:
-                        return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "DENIED", "ALLOWED", "permission_denied", sha, n_pages, "extract_permission_denied")
-                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages)
+                        return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "DENIED", "ALLOWED", "permission_denied", sha, n_pages, "extract_permission_denied"), {}, ()
+                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages), {}, ()
                 if doc.is_encrypted:
-                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages)
+                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages), {}, ()
                 if n_pages == 0:
-                    return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages")
-                return PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages)
+                    return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages"), {}, ()
+                return PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages), {}, ()
             finally:
                 doc.close()
         except Exception as exc:
-            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"fitz_open_failed:{type(exc).__name__}")
+            return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"fitz_open_failed:{type(exc).__name__}"), {}, ()
 
-    return PreflightReport("UNENCRYPTED", "UNKNOWN", "UNKNOWN", "readable", sha, 0)
+    return PreflightReport("UNENCRYPTED", "UNKNOWN", "UNKNOWN", "readable", sha, 0), {}, ()
+
+
+def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
+    """Two-axis PDF preflight: auth/password state + extract/render permissions + SHA-256."""
+    pf, _, _ = _inspect_pdf_document_once(path, password=password)
+    return pf
 
 
 def classify_pdf_readability(path: Path, *, password: str = "") -> tuple[str, str | None]:
@@ -4034,38 +4360,7 @@ def classify_pdf_readability(path: Path, *, password: str = "") -> tuple[str, st
 
 def _inspect_pdf_font_tounicode_risk(path: Path, *, password: str = "") -> dict[int, float]:
     """Inspect per-page PDF font dictionaries for missing /ToUnicode or risky Type3/Symbol fonts."""
-    if not importlib.util.find_spec("pypdf"):
-        return {}
-    risks: dict[int, float] = {}
-    try:
-        from pypdf import PdfReader
-        reader = PdfReader(str(path))
-        if reader.is_encrypted:
-            reader.decrypt(password)
-        for idx, page in enumerate(reader.pages, 1):
-            res = page.get("/Resources")
-            if not res or "/Font" not in res:
-                risks[idx] = 0.0
-                continue
-            font_dict = res["/Font"].get_object()
-            page_risk = 0.0
-            for fref in font_dict.values():
-                fobj = fref.get_object()
-                subtype = str(fobj.get("/Subtype", ""))
-                base_font = str(fobj.get("/BaseFont", "")).lower()
-                has_tounicode = "/ToUnicode" in fobj
-                has_std_enc = str(fobj.get("/Encoding", "")) in ("/WinAnsiEncoding", "/MacRomanEncoding", "/StandardEncoding")
-                if any(tok in base_font for tok in ("symbol", "mtextra", "wingdings", "zapfdingbats")):
-                    page_risk = max(page_risk, 0.55 if not has_tounicode else 0.15)
-                elif subtype == "/Type3" and not has_tounicode:
-                    page_risk = max(page_risk, 0.60)
-                elif not has_tounicode and not has_std_enc and subtype == "/Type0":
-                    page_risk = max(page_risk, 0.45)
-                elif not has_tounicode:
-                    page_risk = max(page_risk, 0.20)
-            risks[idx] = page_risk
-    except Exception:
-        return {}
+    _, risks, _ = _inspect_pdf_document_once(path, password=password)
     return risks
 
 
@@ -4312,32 +4607,23 @@ def _pdfplumber_extract_table_adaptive(tbl: Any, page: Any) -> list[list[Any]]:
             return tbl.extract() or []
 
 
-def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def _extract_pages_with_pdfplumber(
+    path: Path,
+    *,
+    password: str = "",
+    precomputed_font_risks: dict[int, float] | None = None,
+    precomputed_bookmarks: Sequence[tuple[str, int, int]] | None = None,
+) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     import pdfplumber  # type: ignore[import-not-found]
-    font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
-    bookmarks: list[tuple[str, int, int]] = []
-    if importlib.util.find_spec("pypdf"):
+    font_risks = precomputed_font_risks if precomputed_font_risks is not None else _inspect_pdf_font_tounicode_risk(path, password=password)
+    bookmarks: list[tuple[str, int, int]] = list(precomputed_bookmarks) if precomputed_bookmarks is not None else []
+    if precomputed_bookmarks is None and importlib.util.find_spec("pypdf"):
         try:
             from pypdf import PdfReader
             reader = PdfReader(str(path))
             if reader.is_encrypted:
                 reader.decrypt(password)
-            outline = getattr(reader, "outline", None)
-            if outline:
-                def _walk(items: Any, level: int) -> None:
-                    for it in items:
-                        if isinstance(it, list):
-                            _walk(it, level + 1)
-                        else:
-                            t = getattr(it, "title", None)
-                            if t:
-                                try:
-                                    pg = reader.get_destination_page_number(it)
-                                    if pg is not None and pg >= 0:
-                                        bookmarks.append((str(t).strip(), int(pg) + 1, level))
-                                except Exception:
-                                    pass
-                _walk(outline, 1)
+            bookmarks.extend(_extract_reader_bookmarks(reader))
         except Exception:
             pass
 
@@ -4380,7 +4666,7 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
                 found_tbls = page.find_tables() or []
             except Exception:
                 found_tbls = []
-            for tbl in found_tbls:
+            for tbl_idx, tbl in enumerate(found_tbls):
                 cols = tuple(tuple(float(v) for v in col.bbox) for col in tbl.columns)
                 if len(cols) < 2:
                     # Reject empty diagram frames and degenerate 1-col frames so booktabs X-projection can recover columns
@@ -4391,18 +4677,32 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
                         # Reject pixel/heatmap micro-grids (e.g., attention matrix plots) masquerading as 20+ column tables
                         continue
                 raw_cells = _pdfplumber_extract_table_adaptive(tbl, page)
-                if not raw_cells or len(raw_cells) < 2:
-                    continue
-                total_cells = sum(len(r) for r in raw_cells)
-                non_empty_cells = sum(1 for r in raw_cells for c in r if clean_cell(c))
-                min_density = 0.35 if len(cols) >= 12 else 0.15
-                if non_empty_cells < 2 or (non_empty_cells / max(1, total_cells)) < min_density:
+                if not raw_cells:
                     continue
                 tb = tuple(float(v) for v in tbl.bbox)
                 cboxes = tuple(
                     tuple(tuple(float(v) for v in box) if box is not None else None for box in row.cells)
                     for row in tbl.rows
                 )
+                ext_method = "lattice_table"
+                if len(raw_cells) == 1:
+                    if sum(1 for c in raw_cells[0] if clean_cell(c)) < 2:
+                        continue
+                    bottom_limit = float(found_tbls[tbl_idx + 1].bbox[1]) if (tbl_idx + 1 < len(found_tbls)) else ph
+                    unruled_rows, unruled_boxes, exp_y1 = _extract_unruled_rows_below_header(
+                        words, tb, cols, bottom_limit, page_height=ph
+                    )
+                    if not unruled_rows:
+                        continue
+                    raw_cells = [raw_cells[0]] + list(unruled_rows)
+                    cboxes = cboxes + unruled_boxes
+                    tb = (tb[0], tb[1], tb[2], max(tb[3], exp_y1))
+                    ext_method = "semi_ruled_table"
+                total_cells = sum(len(r) for r in raw_cells)
+                non_empty_cells = sum(1 for r in raw_cells for c in r if clean_cell(c))
+                min_density = 0.35 if len(cols) >= 12 else 0.15
+                if non_empty_cells < 2 or (non_empty_cells / max(1, total_cells)) < min_density:
+                    continue
                 cap, tlbl, uhint, tabove, sabove, b_above, b_below = _find_caption_and_body_context(tb, idx, blocks, ph)
                 lattice_snaps.append(
                     TableSnapshot(
@@ -4411,7 +4711,8 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
                         cell_boxes=cboxes, page_width=pw, page_height=ph,
                         text_above=tabove, section_text=sabove, table_index=len(lattice_snaps),
                         caption=cap, table_label=tlbl, unit_hint=uhint,
-                        extraction_method="lattice_table",
+                        extraction_method=ext_method,
+                        header_row_count_hint=1 if ext_method == "semi_ruled_table" else None,
                         body_text_below=b_below, body_text_above=b_above,
                     )
                 )
@@ -4428,12 +4729,19 @@ def _extract_pages_with_pdfplumber(path: Path, *, password: str = "") -> tuple[t
     return tuple(pages), tuple(bookmarks)
 
 
-def _extract_pages_with_pypdf(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def _extract_pages_with_pypdf(
+    path: Path,
+    *,
+    password: str = "",
+    precomputed_font_risks: dict[int, float] | None = None,
+    precomputed_bookmarks: Sequence[tuple[str, int, int]] | None = None,
+) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     from pypdf import PdfReader
-    font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
+    font_risks = precomputed_font_risks if precomputed_font_risks is not None else _inspect_pdf_font_tounicode_risk(path, password=password)
     reader = PdfReader(str(path))
     if reader.is_encrypted:
         reader.decrypt(password)
+    bookmarks = tuple(precomputed_bookmarks) if precomputed_bookmarks is not None else _extract_reader_bookmarks(reader)
     pages: list[PageLayout] = []
     for idx, page in enumerate(reader.pages, 1):
         box = page.mediabox
@@ -4448,23 +4756,174 @@ def _extract_pages_with_pypdf(path: Path, *, password: str = "") -> tuple[tuple[
             y0 = 50.0 + (b_i - 1) * y_step
             blocks.append(TextBlock(f"p{idx}_b{b_i:02d}", idx, pid, (50.0, y0, max(60.0, pw - 50.0), min(ph, y0 + y_step - 4.0)), para, extraction_method="pypdf_text", confidence=None))
         pages.append(PageLayout(idx, pid, pw, ph, blocks=tuple(blocks), raw_text=raw, extraction_method="pypdf_text", pdf_object_id=obj_id, font_risk=font_risks.get(idx, 0.0)))
-    return tuple(pages), ()
+    return tuple(pages), bookmarks
 
 
-def extract_pdf_pages(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def extract_pdf_pages(
+    path: Path,
+    *,
+    password: str = "",
+    precomputed_font_risks: dict[int, float] | None = None,
+    precomputed_bookmarks: Sequence[tuple[str, int, int]] | None = None,
+) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     """Extract raw PageLayouts using best available backend (`fitz` -> `pdfplumber` -> `pypdf`)."""
     if importlib.util.find_spec("fitz"):
-        return _extract_pages_with_fitz(path, password=password)
+        pages, fitz_bm = _extract_pages_with_fitz(path, password=password)
+        return pages, tuple(fitz_bm) or tuple(precomputed_bookmarks or ())
     if importlib.util.find_spec("pdfplumber"):
-        return _extract_pages_with_pdfplumber(path, password=password)
+        return _extract_pages_with_pdfplumber(
+            path,
+            password=password,
+            precomputed_font_risks=precomputed_font_risks,
+            precomputed_bookmarks=precomputed_bookmarks,
+        )
     if importlib.util.find_spec("pypdf"):
-        return _extract_pages_with_pypdf(path, password=password)
+        return _extract_pages_with_pypdf(
+            path,
+            password=password,
+            precomputed_font_risks=precomputed_font_risks,
+            precomputed_bookmarks=precomputed_bookmarks,
+        )
     raise RuntimeError("No supported PDF backend found (fitz, pdfplumber, or pypdf required).")
 
 
 # ---------------------------------------------------------------------------
 # Module 9: End-to-End Document Orchestration & Output Contract Assembly
 # ---------------------------------------------------------------------------
+
+
+def estimate_tokens(
+    text: str,
+    *,
+    tokenizer: Callable[[str], int] | None = None,
+    allow_heuristic: bool = True,
+) -> tuple[int | None, str]:
+    """Count tokens via actual model tokenizer or explicit deterministic heuristic fallback."""
+    if not isinstance(text, str):
+        return None, "invalid_input"
+    if tokenizer is not None:
+        try:
+            count = tokenizer(text)
+            if isinstance(count, int) and count >= 0:
+                return count, "model_tokenizer"
+        except Exception:
+            return None, "tokenizer_error"
+    if not allow_heuristic:
+        return None, "unavailable_no_model_tokenizer"
+
+    tokens = 0
+    ascii_run = 0
+    for ch in text:
+        code = ord(ch)
+        if ch.isspace():
+            if ascii_run:
+                tokens += (ascii_run + 2) // 3
+                ascii_run = 0
+        elif code < 128 and (ch.isalnum() or ch == "_"):
+            ascii_run += 1
+        else:
+            if ascii_run:
+                tokens += (ascii_run + 2) // 3
+                ascii_run = 0
+            tokens += 1
+    if ascii_run:
+        tokens += (ascii_run + 2) // 3
+    return tokens, "deterministic_heuristic_no_model_tokenizer"
+
+
+def build_token_budget_plan(
+    markdown: str,
+    *,
+    max_chunk_tokens: int = 12000,
+    response_limit: int = 16384,
+) -> dict[str, Any]:
+    """Partition emitted Markdown along HTML-comment block anchors for Harbor 16,384-token response budgeting."""
+    total_toks, tok_kind = estimate_tokens(markdown or "", allow_heuristic=True)
+    total_est = int(total_toks or 0)
+    exceeds = total_est > response_limit
+    if not markdown:
+        return {
+            "estimated_total_tokens": 0,
+            "estimation_kind": tok_kind,
+            "response_token_limit": response_limit,
+            "exceeds_single_response_budget": False,
+            "chunks": [],
+        }
+
+    anchor_matches = [m.start() for m in re.finditer(r"(?=<!-- block:)", markdown)]
+    starts = anchor_matches if anchor_matches else [0]
+    if starts[0] != 0:
+        starts.insert(0, 0)
+    spans = [(starts[i], starts[i + 1] if i + 1 < len(starts) else len(markdown)) for i in range(len(starts))]
+
+    chunks: list[dict[str, Any]] = []
+    cur_start = 0
+    cur_end = 0
+    cur_tokens = 0
+    cur_blocks = 0
+
+    for s, e in spans:
+        piece = markdown[s:e]
+        p_toks, _ = estimate_tokens(piece, allow_heuristic=True)
+        p_est = int(p_toks or 0)
+        if cur_blocks > 0 and (cur_tokens + p_est) > max_chunk_tokens:
+            chunks.append({
+                "chunk_id": len(chunks) + 1,
+                "start_char": cur_start,
+                "end_char": cur_end,
+                "estimated_tokens": cur_tokens,
+                "block_count": cur_blocks,
+            })
+            cur_start = s
+            cur_end = e
+            cur_tokens = p_est
+            cur_blocks = 1
+        else:
+            if cur_blocks == 0:
+                cur_start = s
+            cur_end = e
+            cur_tokens += p_est
+            cur_blocks += 1
+    if cur_blocks > 0:
+        chunks.append({
+            "chunk_id": len(chunks) + 1,
+            "start_char": cur_start,
+            "end_char": cur_end,
+            "estimated_tokens": cur_tokens,
+            "block_count": cur_blocks,
+        })
+
+    return {
+        "estimated_total_tokens": total_est,
+        "estimation_kind": tok_kind,
+        "response_token_limit": response_limit,
+        "exceeds_single_response_budget": exceeds,
+        "chunks": chunks,
+    }
+
+
+def detect_prompt_injection_blocks(pages: Sequence[PageLayout]) -> list[dict[str, Any]]:
+    """Audit extracted text blocks for untrusted PDF-embedded prompt-injection patterns without altering content."""
+    flagged: list[dict[str, Any]] = []
+    for pg in pages:
+        for blk in pg.blocks:
+            if blk.role in ("running_header", "running_footer", "line_number", "margin_stamp") or blk.health_status == "corrupted":
+                continue
+            m = _PROMPT_INJECTION_RE.search(blk.text or "")
+            if m:
+                flagged.append({
+                    "code": "prompt_injection_suspect",
+                    "page": blk.page,
+                    "physical_page_id": blk.physical_page_id,
+                    "block_id": blk.block_id,
+                    "bbox": [round(v, 2) for v in blk.bbox],
+                    "extraction_method": blk.extraction_method,
+                    "confidence": None,
+                    "attempted_methods": [blk.extraction_method],
+                    "resolved": False,
+                    "detail": f"Detected untrusted instruction-like phrase in PDF text: {m.group(0)!r}",
+                })
+    return flagged
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -4728,6 +5187,20 @@ def run_parsing_pipeline_on_layouts(
                     "attempted_methods": [blk.extraction_method],
                     "resolved": False,
                     "detail": blk.health_detail or "Minor isolated glyph encoding defect.",
+                })
+            elif _PROMPT_INJECTION_RE.search(blk.text or ""):
+                m_inj = _PROMPT_INJECTION_RE.search(blk.text or "")
+                unreliable_regions.append({
+                    "code": "prompt_injection_suspect",
+                    "page": blk.page,
+                    "physical_page_id": blk.physical_page_id,
+                    "block_id": blk.block_id,
+                    "bbox": [round(v, 2) for v in blk.bbox],
+                    "extraction_method": blk.extraction_method,
+                    "confidence": None,
+                    "attempted_methods": [blk.extraction_method],
+                    "resolved": False,
+                    "detail": f"Untrusted instruction-like phrase preserved verbatim as data: {m_inj.group(0)!r}" if m_inj else "prompt_injection_suspect",
                 })
             elif blk.role == "display_formula":
                 unreliable_regions.append({
@@ -5127,13 +5600,10 @@ def run_parsing_pipeline_on_layouts(
     result["execution"] = {
         "model_requests": 0,
         "elapsed_seconds": round(active_budget.elapsed(), 4),
+        "thresholds_snapshot": dict(FROZEN_THRESHOLDS),
+        "token_budget": build_token_budget_plan(markdown_text),
         "config_hash": hashlib.sha256(
-            json.dumps({
-                "prev_bottom": PREV_BOTTOM_Y_MIN,
-                "next_top": NEXT_TOP_Y_MAX,
-                "col_iou": COLUMN_X_IOU_MIN,
-                "max_ocr_pages": MAX_OCR_PAGES,
-            }, sort_keys=True).encode("utf-8")
+            json.dumps(FROZEN_THRESHOLDS, sort_keys=True).encode("utf-8")
         ).hexdigest(),
         "content_sha256": _compute_content_sha256(result),
     }
@@ -5244,10 +5714,10 @@ def parse_pdf_file(
     md_out: Path | None = None,
     structure_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Parse a PDF file end-to-end with two-axis preflight, deadline budget, and honest reporting."""
+    """Parse a PDF file end-to-end with single-open preflight, deadline budget, and honest reporting."""
     pdf_path = Path(pdf_path)
     budget = DeadlineBudget(soft_seconds=soft_timeout, hard_seconds=hard_timeout)
-    pf = preflight_pdf(pdf_path, password=password)
+    pf, font_risks, pre_bookmarks = _inspect_pdf_document_once(pdf_path, password=password)
     if pf.auth_status in ("CORRUPT_PDF", "PASSWORD_REQUIRED", "PASSWORD_INVALID", "UNSUPPORTED_ENCRYPTION") or pf.extract_permission == "DENIED":
         fail_status = pf.legacy_status
         fail_code = "permission_denied" if pf.extract_permission == "DENIED" and pf.auth_status.startswith("UNLOCKED") else fail_status
@@ -5307,12 +5777,19 @@ def parse_pdf_file(
         result["execution"] = {
             "model_requests": 0,
             "elapsed_seconds": round(budget.elapsed(), 4),
-            "config_hash": "",
+            "thresholds_snapshot": dict(FROZEN_THRESHOLDS),
+            "token_budget": build_token_budget_plan(result.get("markdown", "")),
+            "config_hash": hashlib.sha256(json.dumps(FROZEN_THRESHOLDS, sort_keys=True).encode("utf-8")).hexdigest(),
             "content_sha256": _compute_content_sha256(result),
         }
         return result
 
-    pages, bookmarks = extract_pdf_pages(pdf_path, password=password)
+    pages, bookmarks = extract_pdf_pages(
+        pdf_path,
+        password=password,
+        precomputed_font_risks=font_risks,
+        precomputed_bookmarks=pre_bookmarks,
+    )
     ocr_engine: OcrEngine | None = None
     if enable_ocr:
         ocr_engine, _ = detect_offline_ocr_engine()
