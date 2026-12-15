@@ -1575,6 +1575,128 @@ def test_booktabs_ignores_caption_between_rules() -> None:
     assert "Table 7" in snaps[0].caption
 
 
+def test_v25_latex_11pt_title_activates_author_zone() -> None:
+    title_blk = psp.TextBlock(
+        block_id="p1_b01", page=1, physical_page_id="pdf-page-000001",
+        bbox=(116.0, 70.0, 481.0, 100.0),
+        text="Pre-training of Deep Bidirectional Transformers",
+        avg_font_size=14.35, is_bold=True,
+    )
+    author_blk = psp.TextBlock(
+        block_id="p1_b02", page=1, physical_page_id="pdf-page-000001",
+        bbox=(122.0, 130.0, 478.0, 142.0),
+        text="Alice Researcher Bob Collaborator Carol Author",
+        avg_font_size=11.96, is_bold=True,
+    )
+    abs_blk = psp.TextBlock(
+        block_id="p1_b03", page=1, physical_page_id="pdf-page-000001",
+        bbox=(158.0, 224.0, 204.0, 236.0),
+        text="Abstract",
+        avg_font_size=11.96, is_bold=True,
+    )
+    intro_blk = psp.TextBlock(
+        block_id="p1_b04", page=1, physical_page_id="pdf-page-000001",
+        bbox=(72.0, 320.0, 175.0, 333.0),
+        text="1. Introduction",
+        avg_font_size=11.96, is_bold=True,
+    )
+    body_blk = psp.TextBlock(
+        block_id="p1_b05", page=1, physical_page_id="pdf-page-000001",
+        bbox=(72.0, 345.0, 285.0, 620.0),
+        text=("Standard 11pt LaTeX conference body text paragraph explaining empirical methodology and benchmarks across tasks. " * 6),
+        avg_font_size=10.91, is_bold=False,
+    )
+    pg = psp.PageLayout(
+        page=1, physical_page_id="pdf-page-000001", width=595.0, height=842.0,
+        blocks=(title_blk, author_blk, abs_blk, intro_blk, body_blk),
+        extraction_method="pdfplumber_layout",
+    )
+    sec_idx, _ = psp.build_scientific_section_index([pg])
+    titles = [e.title for e in sec_idx.entries]
+    assert "Pre-training of Deep Bidirectional Transformers" in titles
+    assert "Abstract" in titles
+    assert "1. Introduction" in titles
+    assert not any("Alice Researcher" in t for t in titles)
+
+
+def test_v25_table_caption_excludes_figure_and_supports_below() -> None:
+    fig_above = psp.TextBlock(
+        block_id="p1_b01", page=1, physical_page_id="pdf-page-000001",
+        bbox=(60.0, 150.0, 290.0, 180.0),
+        text="Figure 4. Training curves across epochs.",
+        role="caption", avg_font_size=9.5,
+    )
+    tbl_below = psp.TextBlock(
+        block_id="p1_b02", page=1, physical_page_id="pdf-page-000001",
+        bbox=(60.0, 328.0, 290.0, 348.0),
+        text="Table 2. Top-1 validation error (%) across depths.",
+        role="caption", avg_font_size=9.5,
+    )
+    other_col_tbl = psp.TextBlock(
+        block_id="p1_b03", page=1, physical_page_id="pdf-page-000001",
+        bbox=(330.0, 322.0, 540.0, 342.0),
+        text="Table 4. Unrelated right-column benchmark results.",
+        role="caption", avg_font_size=9.5,
+    )
+    cap, tlbl, *_ = psp._find_caption_and_body_context(
+        (60.0, 200.0, 290.0, 318.0), 1, (fig_above, tbl_below, other_col_tbl), 792.0
+    )
+    assert tlbl == "table 2"
+    assert "Table 2." in cap
+    assert "Figure 4" not in cap
+
+    # Counterexample 1: Table caption above takes precedence over Table caption below
+    tbl_above = psp.TextBlock(
+        block_id="p1_b04", page=1, physical_page_id="pdf-page-000001",
+        bbox=(60.0, 172.0, 290.0, 190.0),
+        text="Table 1. Primary ablation summary.",
+        role="caption", avg_font_size=9.5,
+    )
+    cap2, tlbl2, *_ = psp._find_caption_and_body_context(
+        (60.0, 200.0, 290.0, 318.0), 1, (tbl_above, tbl_below), 792.0
+    )
+    assert tlbl2 == "table 1" and "Table 1." in cap2
+
+    # Counterexample 2: left-column table ignores neighboring right-column below caption
+    cap3, tlbl3, *_ = psp._find_caption_and_body_context(
+        (60.0, 200.0, 280.0, 318.0), 1, (other_col_tbl,), 792.0
+    )
+    assert cap3 == "" and tlbl3 is None
+
+
+def test_v25_figure_region_filter_and_counterexamples() -> None:
+    diag_bbox = (120.0, 90.0, 280.0, 160.0)
+    fig2_cap = psp.TextBlock(
+        block_id="p1_b01", page=1, physical_page_id="pdf-page-000001",
+        bbox=(72.0, 182.0, 520.0, 210.0),
+        text="Figure 2: Encoder architecture diagram illustrating token blocks.",
+        role="caption", avg_font_size=9.5,
+    )
+    assert psp._is_inside_figure_region(diag_bbox, (fig2_cap,), page_height=842.0, has_table_caption=False) is True
+
+    # Counterexample 1: real table carrying Table N caption
+    assert psp._is_inside_figure_region(diag_bbox, (fig2_cap,), page_height=842.0, has_table_caption=True) is False
+
+    # Counterexample 2: left-column table beside non-overlapping right-column Figure 3
+    fig3_right = psp.TextBlock(
+        block_id="p1_b02", page=1, physical_page_id="pdf-page-000001",
+        bbox=(320.0, 182.0, 540.0, 210.0),
+        text="Figure 3: Right-column visualization.",
+        role="caption", avg_font_size=9.5,
+    )
+    assert psp._is_inside_figure_region((60.0, 90.0, 240.0, 160.0), (fig3_right,), page_height=842.0, has_table_caption=False) is False
+
+    # Counterexample 3: table separated from lower Figure 2 by body prose barrier
+    prose_barrier = psp.TextBlock(
+        block_id="p1_b03", page=1, physical_page_id="pdf-page-000001",
+        bbox=(72.0, 166.0, 520.0, 179.0),
+        text="Following the quantitative evaluation above, we next present a qualitative schematic illustration in Figure 2.",
+        role="body", avg_font_size=10.0,
+    )
+    assert psp._is_inside_figure_region(diag_bbox, (prose_barrier, fig2_cap), page_height=842.0, has_table_caption=False) is False
+
+
+
 
 
 

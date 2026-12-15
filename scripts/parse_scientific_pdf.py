@@ -203,6 +203,14 @@ _CAPTION_RE = re.compile(
     r"\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
     re.IGNORECASE,
 )
+_TABLE_CAPTION_RE = re.compile(
+    r"^\s*(?:Supplementary\s+)?(?:Table|Tab\.?|表|附表)\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
+    re.IGNORECASE,
+)
+_FIGURE_CAPTION_RE = re.compile(
+    r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Scheme|Chart|图|附图)\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
+    re.IGNORECASE,
+)
 _TABLE_LABEL_RE = re.compile(
     r"\b((?:Supplementary\s+)?(?:Table|Tab\.?)\s*[A-Za-z]?\d+(?:[.\-]\d+)*)\b|"
     r"((?:附表|表)\s*[A-Za-z]?\d+(?:[.\-]\d+)*)",
@@ -1480,16 +1488,47 @@ def _find_caption_and_body_context(
 
     caption = ""
     table_label: str | None = None
+    max_cap_gap = 0.14 * max(1.0, page_height)
     for b in reversed(recent_above):
-        if _CAPTION_RE.match(b.text.strip()) and (ty0 - b.bbox[3]) <= 0.14 * max(1.0, page_height):
-            caption = b.text.strip()
+        btxt = b.text.strip()
+        if _TABLE_CAPTION_RE.match(btxt) and (ty0 - b.bbox[3]) <= max_cap_gap:
+            caption = btxt
             m = _TABLE_LABEL_RE.search(caption)
             if m:
                 table_label = normalize_text(m.group(1) or m.group(2))
             break
+        if _FIGURE_CAPTION_RE.match(btxt):
+            break
+    if not caption:
+        # Academic styles (e.g. ACL/NAACL/CVPR) frequently place "Table N:" directly below the table
+        cand_below = [
+            b for b in blocks
+            if b.role not in ("running_header", "running_footer", "line_number", "margin_stamp")
+            and b.bbox[1] >= ty1 - 2.0
+            and (b.bbox[1] - ty1) <= max_cap_gap
+            and (
+                _interval_overlap(tx0 - 20.0, tx1 + 20.0, b.bbox[0], b.bbox[2])
+                >= 0.25 * max(1.0, min(tx1 - tx0, b.bbox[2] - b.bbox[0]))
+            )
+        ]
+        cand_below.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+        for b in cand_below:
+            btxt = b.text.strip()
+            if _TABLE_CAPTION_RE.match(btxt):
+                caption = btxt
+                m = _TABLE_LABEL_RE.search(caption)
+                if m:
+                    table_label = normalize_text(m.group(1) or m.group(2))
+                break
+            if _FIGURE_CAPTION_RE.match(btxt) or (b.role == "body" and len(btxt) >= 80 and not _CAPTION_RE.match(btxt)):
+                break
     if not caption and recent_above:
         last_line = recent_above[-1]
-        if _CONTINUATION_MARKER_RE.search(last_line.text) and (ty0 - last_line.bbox[3]) <= 0.12 * max(1.0, page_height):
+        if (
+            _CONTINUATION_MARKER_RE.search(last_line.text)
+            and not _FIGURE_CAPTION_RE.match(last_line.text.strip())
+            and (ty0 - last_line.bbox[3]) <= 0.12 * max(1.0, page_height)
+        ):
             caption = last_line.text.strip()
             m = _TABLE_LABEL_RE.search(caption)
             if m:
@@ -1778,6 +1817,9 @@ def extract_booktabs_tables_from_page(
         caption, table_label, unit_hint, text_above, section_text, body_above, body_below = (
             _find_caption_and_body_context(cand_bbox, page_layout.page, page_layout.blocks, h)
         )
+        if _is_inside_figure_region(cand_bbox, page_layout.blocks, page_height=h, has_table_caption=bool(caption)):
+            # Reject schematic figure sub-diagrams lying immediately above an unseparated Figure caption
+            continue
         snapshots.append(
             TableSnapshot(
                 page=page_layout.page,
@@ -1832,6 +1874,49 @@ def _is_mixed_orientation_plot_box(
             upright_words += 1
     total = rot_words + upright_words
     return rot_words >= 1 and upright_words >= 2 and total > 0 and (rot_words / total) < 0.70
+
+
+def _is_inside_figure_region(
+    table_bbox: BBox,
+    blocks: Sequence[TextBlock],
+    *,
+    page_height: float,
+    has_table_caption: bool = False,
+) -> bool:
+    """Return True when a candidate table box sits directly above a Figure caption with no prose/table barrier."""
+    if has_table_caption or not blocks:
+        return False
+    tx0, ty0, tx1, ty1 = table_bbox
+    tw = max(1.0, tx1 - tx0)
+    h = max(1.0, page_height)
+    for fc in blocks:
+        ftxt = fc.text.strip()
+        if not _FIGURE_CAPTION_RE.match(ftxt):
+            continue
+        if fc.bbox[1] < ty0 or (fc.bbox[1] - ty1) > 0.48 * h:
+            continue
+        if _interval_overlap(tx0, tx1, fc.bbox[0], fc.bbox[2]) < 0.40 * tw:
+            continue
+        band_x0 = min(tx0, fc.bbox[0]) - 2.0
+        band_x1 = max(tx1, fc.bbox[2]) + 2.0
+        has_barrier = False
+        for b in blocks:
+            if b is fc:
+                continue
+            btxt = b.text.strip()
+            if not btxt or b.bbox[1] < ty1 - 1.0 or b.bbox[3] > fc.bbox[1] + 1.0:
+                continue
+            bw = max(1.0, b.bbox[2] - b.bbox[0])
+            if _interval_overlap(band_x0, band_x1, b.bbox[0], b.bbox[2]) < 0.35 * bw:
+                continue
+            is_heading = (len(btxt) <= 80 and (bool(_ARABIC_HEADING_RE.match(btxt)) or bool(_ROMAN_HEADING_RE.match(btxt))))
+            is_prose = (b.role == "body" and len(btxt) >= 80 and not _CAPTION_RE.match(btxt))
+            if _TABLE_CAPTION_RE.match(btxt) or is_prose or is_heading:
+                has_barrier = True
+                break
+        if not has_barrier:
+            return True
+    return False
 
 
 def _deduplicate_overlapping_tables(tables: Sequence[TableSnapshot]) -> tuple[TableSnapshot, ...]:
@@ -2051,7 +2136,7 @@ def _classify_scientific_heading(
     size_ratio = block.avg_font_size / max(1.0, body_font_size)
     norm = normalize_text(text)
 
-    if allow_document_title and is_first_page_top and size_ratio >= 1.32 and len(text) >= 8 and not _ARABIC_HEADING_RE.match(text):
+    if allow_document_title and is_first_page_top and (size_ratio >= 1.25 or (block.is_bold and size_ratio >= 1.20)) and len(text) >= 8 and not _ARABIC_HEADING_RE.match(text) and norm not in _UNNUMBERED_SECTION_KEYWORDS:
         return (1, "document_title")
 
     if m := _APPENDIX_HEADING_RE.match(text):
@@ -4885,6 +4970,8 @@ def _extract_pages_with_pdfplumber(
                 if non_empty_cells < 2 or (non_empty_cells / max(1, total_cells)) < min_density:
                     continue
                 cap, tlbl, uhint, tabove, sabove, b_above, b_below = _find_caption_and_body_context(tb, idx, blocks, ph)
+                if _is_inside_figure_region(tb, blocks, page_height=ph, has_table_caption=bool(cap)):
+                    continue
                 lattice_snaps.append(
                     TableSnapshot(
                         page=idx, physical_page_id=pid, bbox=tb, columns=cols,

@@ -2,7 +2,7 @@
 
 - **赛题 ID**：`product-arena-08-3027d350`（官方规范 `ARMI:2611.000030v16`，评分策略 `llm_judge_topic_markdown`）
 - **公开仓库**：https://github.com/ershiwu07/bohrium-skill-pdf-parsing
-- **当前版本**：v2.4（跨版式盲测泛化修复 + FIA 进阶工程能力移植 + 33 项单测与反例 + 三篇真实公开论文端到端验证）
+- **当前版本**：v2.5（表/图题注隔离与下置支持 + 图区结构框拒收 + 11pt 主标题作者带收口 + 36 项单测与反例 + 四篇真实公开论文端到端验证）
 
 ---
 
@@ -38,21 +38,21 @@
 
 ---
 
-## 三、好效果（v2.4 实测结果与适用边界）
+## 三、好效果（v2.5 实测结果与适用边界）
 
-1. **自动化单元测试（`pytest -v`）**：**33 passed**（0 failed / 0 skipped），覆盖 v2–v2.3 全部契约与反例及 v2.4 新增的 Type1/TeX 粗体识别与常规字体反例、2D 曲线图混排/Y 轴标签拦截与纯正立/纯横置表格反例、多行表头半有线恢复与子框去重、以及横线夹图注防误检与跨规则隔离。
+1. **自动化单元测试（`pytest -v`）**：**36 passed**（0 failed / 0 skipped），覆盖 v2–v2.4 全部契约与反例及 v2.5 新增的 11pt 标题激活作者带、表/图题注严格分离与表下题注支持（含跨栏/上下优先级反例）及图区示意图抑制与三类保护反例。
 2. **提交包预检（`verify_parse.py --preflight .`）**：纯文本 UTF-8、无二进制/PDF/符号链接，文件数与体积均大幅低于 Harbor 限制。
 3. **故障注入与阅读顺序消融（`evaluate_parsing.py --run-offline-bench`）**：
    - `A01–A11`：**11 / 11 全部通过**（`ok: true`）；
    - 双栏混排对齐间隙消融：`baseline_naive_yx` F1=`0.625` / 交错率=`0.6667` → `skill_v2_full` **F1=`1.0` / 交错率=`0.0`**。
 4. **真实公开科研论文实测对比（PDF 存放在仓库外 `D:\bohrium-skills\.tmp\eval_pdfs`）**：
-   - **`SIGMOD2019-demo-duckdb.pdf`**（4 页，`0.428s`，`verify_passed=True`，0 errs / 0 warns，`repeat_content_sha256_match=True`）：
-     - 首块即准确输出 `# DuckDB: an Embeddable Analytical Database` → 两位作者与邮箱 → `# ABSTRACT` → 左栏 → 右栏；
-     - `sections_detected = 8` 零杂质（`2 DESIGN AND IMPLEMENTATION` 完整保留，无作者名/问号误入）；`tables_detected = 0`（清除 p.3 全部 3 个架构图空框误报）；正文字词空格完整还原。
-   - **`arxiv-1706.03762.pdf`**（15 页，`1.587s`，`verify_passed=True`，仅 p.4 孤立 `(cid:80)` 诚实警告，`repeat_content_sha256_match=True`）：
-     - 全文词间空格还原（`Provided proper attribution is provided...`）；
-     - `tables_detected = 4`（准确命中全文唯一 4 张真实三线表：`p.6` 4 列、`p.8` 4 列、`p.9` 修复为 `7` 列 23 行 `booktabs_vector`、`p.10` 3 列，并清除了 p.13–15 注意力热力图微网格误检）。
-   - **`arxiv-1512.03385.pdf`（v2.4 新增跨版式盲测，ResNet，12 页，`1.748s`，`verify_passed=True`，0 errs / 0 warns，`repeat_content_sha256_match=True`）**：
-     - 凭 `_font_is_bold`（识别 `NimbusRomNo9L-Medi` 权重）与旋转差异分行切分，完整召回全部 **`15` 个真实章节**（含无 `X ` 污染的 `1. Introduction`、`3. Deep Residual Learning`、`4. Experiments` 及附录 `A/B/C`）；
-     - 经 2D Y 轴旋转框抑制、两栏并排水平线独立成组、横线间图注隔离及嵌套子框去重，准确提取 **`15` 张有效实验表格**（0 曲线图框误检、0 图注伪表、0 嵌套残框，p.12 两栏并排 Localization 三线表完整还原）。
+   - **`SIGMOD2019-demo-duckdb.pdf`**（4 页，`0.373s`，`verify_passed=True`，0 errs / 0 warns，`repeat_content_sha256_match=True`）：
+     - `sections_detected = 8` 零杂质，`tables_detected = 0`，正文字词空格与脚注准确还原。
+   - **`arxiv-1706.03762.pdf`**（15 页，`1.820s`，`verify_passed=True`，仅 p.4 孤立 `(cid:80)` 诚实警告，`repeat_content_sha256_match=True`）：
+     - `sections_detected = 33`，`tables_detected = 4`（准确命中全文唯一 4 张真实三线表）。
+   - **`arxiv-1512.03385.pdf`**（ResNet，12 页，`1.622s`，`verify_passed=True`，0 errs / 0 warns，`repeat_content_sha256_match=True`）：
+     - `sections_detected = 15`，`tables_detected = 15`（全部有效实验表格，`0` 曲线图框/`0` 图注伪表，且均匹配真实 `Table N.` 题注而非邻近 `Figure` 题注）。
+   - **`arxiv-1810.04805.pdf`**（v2.5 新增跨版式 NAACL 盲测，BERT，16 页，`1.524s`，`verify_passed=True`，仅 p.6 孤立字形诚实警告 `suspect_block_has_isolated_glyph_defect:p6_b25`，`repeat_content_sha256_match=True`）：
+     - 凭 `11pt` 主标题阈值校准激活 `in_author_zone`，彻底排除单行居中作者姓名误入章节树（`sections_detected = 19`）；
+     - 凭 `_is_inside_figure_region` 与表下题注检索，清空 p.3/p.5/p.13/p.15 全部架构图节点框误检，精准锁定全篇 **7 张实证结果表**（`tables_detected = 7`）并绑定各自下方 `Table N:` 题注。
 5. **诚实说明适用边界**：当前在 Windows 环境实测通过 `pypdf`、`pdfplumber`、`pdfminer`、`pypdfium2`、`PIL`、`numpy` 通路；Harbor Linux 容器内的 PyMuPDF（`fitz`）、`pdftotext`、`Tesseract`/`RapidOCR` 引擎与官方隐蔽测试集尚未直接运行。

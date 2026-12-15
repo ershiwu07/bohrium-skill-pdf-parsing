@@ -1,5 +1,12 @@
 # DEVLOG — 赛题一：科研 PDF 文档解析 Skill
 
+## 2026-12-15｜v2.5：表/图题注隔离与下置支持、图区节点框拒收及 11pt 标题作者带收口
+- 基于全新 NAACL 双栏盲测论文（`arxiv-1810.04805.pdf` / BERT 16 页）及 CVPR 论文（`arxiv-1512.03385.pdf` / ResNet 12 页）暴露的 3 类共性版式缺陷完成统一修复（零单篇特判）：
+  1. **表/图题注严格分离与表下题注支持（`_TABLE_CAPTION_RE` / `_FIGURE_CAPTION_RE`、`_find_caption_and_body_context`）**：表格不再误挂邻近 `Figure N` 题注；当表上方无表注时，沿同列/水平重叠区向下检索 `Table N:` 题注（遇到 `Figure` 题注或长正文段落即停止，并排除邻栏无关表注）；
+  2. **示意图内部网格与结构框过滤（`_is_inside_figure_region`）**：在 `lattice_table`/`semi_ruled_table` 与 `booktabs_vector` 通道上拦截无自身表注、紧邻下方 `Figure N` 题注且中间无正文/标题/表注隔断的流程图与架构节点框（同步保留带 `Table` 题注的真表、跨栏邻列真表与有正文隔断的表格）；
+  3. **11pt/12pt 论文主标题字号比门限校准（`_classify_scientific_heading`）**：将首页顶部 `document_title` 阈值从 `>= 1.32` 放宽至 `>= 1.25`（加粗 `>= 1.20`，排除 `Abstract` 等无编号章节词），激活 `in_author_zone` 并防止单行居中加粗作者列误入章节树。
+- 新增 3 组机制与反例单元测试，`pytest -v` 扩至 **36 passed**（0 failed / 0 skipped）；四篇真实公开论文（BERT / ResNet / Transformer / DuckDB）全部通过 `verify_parse.py` 12 项硬门禁且 100% 可重复。
+
 ## 2026-12-15｜v2.4：跨版式盲测泛化修复与三篇真实公开论文验证
 - 针对跨版式双栏盲测论文（`arxiv-1512.03385.pdf` / ResNet 12 页）暴露的 5 类共性机制缺陷完成统一修正（全程无任何期刊或论文特判）：
   1. **Type1/TeX 粗体字体权重泛化（`_font_is_bold` / `_BOLD_FONT_RE`）**：扩展识别 `Medi`、`Demi`、`SemiBold`、`Black`、`Heavy` 与 `CMBX`/`SFBX`/`LMBX`/`BX\d` 等无 `Bold` 字样但用于标题的加粗权重（同步接入 `pdfplumber` 与 `fitz` 通道），并在 `_group_words_to_blocks` 对旋转差异 `> 15°` 的词强制分行切段，防止侧边竖排 arXiv 戳记前缀粘入首行编号标题；
