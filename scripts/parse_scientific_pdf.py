@@ -32,12 +32,17 @@ import tempfile
 import threading
 import time
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from types import TracebackType
+
+if __package__:
+    from . import output_contract as contract
+else:
+    import output_contract as contract
 
 BBox = tuple[float, float, float, float]
 
@@ -101,7 +106,8 @@ DEFAULT_OCR_TIMEOUT_SECONDS = 10.0
 DEFAULT_SOFT_DEADLINE_SECONDS = 600.0
 DEFAULT_HARD_DEADLINE_SECONDS = 720.0
 FINAL_RESERVE_SECONDS = 45.0
-MAX_MODEL_REQUESTS = 4
+TARGET_MODEL_REQUESTS = 4
+MAX_MODEL_REQUESTS = 64
 
 FROZEN_THRESHOLDS: dict[str, Any] = {
     "prev_bottom_y_min": PREV_BOTTOM_Y_MIN,
@@ -198,17 +204,18 @@ _BOLD_FONT_RE = re.compile(
 def _font_is_bold(font_name: str) -> bool:
     """Detect bold/medium heading weights across Type1/TrueType/TeX font naming conventions."""
     return bool(font_name and _BOLD_FONT_RE.search(font_name))
+_BAD_CELL_RE = re.compile(r"\(cid:\d+\)|/gid\d+|[\ufffd\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _CAPTION_RE = re.compile(
-    r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Table|Tab\.?|Scheme|Algorithm|Listing|Chart|Box|图|表|附表|附图)"
-    r"\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
+    r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Table|Tab\.?|Scheme|Algorithm|Listing|Chart|Box|图|表|附表|附图|续表)"
+    r"\s*[A-Za-z]?\d+(?:[.\-]\d+)*(?=\b|[\u4e00-\u9fff])(?!\s+(?:shows?|compares?|summarizes?|reports?|presents?|lists?|illustrates?|is|are)\b|(?:显示|表明|说明|给出|展示))",
     re.IGNORECASE,
 )
 _TABLE_CAPTION_RE = re.compile(
-    r"^\s*(?:Supplementary\s+)?(?:Table|Tab\.?|表|附表)\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
+    r"^\s*(?:Supplementary\s+)?(?:Table|Tab\.?|表|附表|续表)\s*[A-Za-z]?\d+(?:[.\-]\d+)*(?=\b|[\u4e00-\u9fff])(?!\s+(?:shows?|compares?|summarizes?|reports?|presents?|lists?|illustrates?|is|are)\b|(?:显示|表明|说明|给出|展示))",
     re.IGNORECASE,
 )
 _FIGURE_CAPTION_RE = re.compile(
-    r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Scheme|Chart|图|附图)\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
+    r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Scheme|Chart|图|附图)\s*[A-Za-z]?\d+(?:[.\-]\d+)*(?=\b|[\u4e00-\u9fff])(?!\s+(?:shows?|compares?|summarizes?|reports?|presents?|lists?|illustrates?|is|are)\b|(?:显示|表明|说明|给出|展示))",
     re.IGNORECASE,
 )
 _TABLE_LABEL_RE = re.compile(
@@ -259,7 +266,7 @@ _UNIT_IN_TEXT_RE = re.compile(
 )
 
 # Multi-style academic section patterns
-_ARABIC_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+){0,3})\.?\s+([A-Za-z\u4e00-\u9fff][^\n]{1,100})$")
+_ARABIC_HEADING_RE = re.compile(r"^\s*(\d+(?:\.\d+){0,3})\.?(?:\s+|(?=[\u4e00-\u9fff]))([A-Za-z\u4e00-\u9fff][^\n]{1,100})$")
 _ROMAN_HEADING_RE = re.compile(r"^\s*([IVX]{1,5})\.\s+([A-Z][^\n]{1,100})$")
 _ALPHA_SUBHEADING_RE = re.compile(r"^\s*([A-Z])\.\s+([A-Z][^\n]{1,100})$")
 _APPENDIX_HEADING_RE = re.compile(
@@ -515,6 +522,7 @@ class TableSnapshot:
     row_source_pages: tuple[tuple[int, str, int, int, BBox], ...] = ()
     col_source_indices: tuple[int, ...] = ()
     inherited_basis_meta: tuple[tuple[str, str], ...] = ()
+    caption_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -703,7 +711,7 @@ def assess_text_health(
         or (legacy_symbol_font and bad_tokens >= 1)
     )
 
-    if len(text.strip()) < 20 and not hard_trigger and bad_tokens == 0:
+    if non_ws_len <= 20 and not hard_trigger and bad_tokens == 0:
         return TextHealthReport(
             healthy=True,
             status="healthy",
@@ -814,6 +822,10 @@ def is_complex_display_formula(block: TextBlock) -> bool:
     if block.role == "caption":
         return False
     lines = [ln for ln in text.splitlines() if ln.strip()]
+    if re.match(r"^\[\d+\]\s+[A-Z]", text):
+        return False
+    if not re.search(r"[=+−×÷±≤≥≈≠∈∉⊂⊆∪∩∑∏∫∂∇√∞α-ωΑ-Ωℝℕℤ]", text):
+        return False
     has_eq_num = bool(_EQUATION_NUM_RE.search(text))
     math_hits = len(_MATH_CHAR_RE.findall(text))
     short_stacked_lines = len(lines) >= 3 and sum(1 for ln in lines if len(ln.strip()) <= 12) >= 2
@@ -964,6 +976,30 @@ def _linear_page_num_block_ids(pages: Sequence[PageLayout]) -> set[str]:
     return best_ids
 
 
+def _localize_glyph_faults(pg: PageLayout) -> PageLayout:
+    """Split damaged lines away from clean neighbours before assigning health."""
+    blocks = []
+    for b in pg.blocks:
+        embedded_caption = any(_CAPTION_RE.match(line.text) and
+                               sum(len(prev.text) < 32 for prev in b.lines[:i]) >= max(3, .8*i)
+                               for i,line in enumerate(b.lines) if i >= 3)
+        if len(b.lines) < 2 or not (_BAD_CELL_RE.search(b.text) or embedded_caption):
+            blocks.append(b)
+            continue
+        groups = []
+        for line in b.lines:
+            if (not groups or _CAPTION_RE.match(line.text) or _BAD_CELL_RE.search(line.text)
+                    or _BAD_CELL_RE.search(groups[-1][-1].text)):
+                groups.append([])
+            groups[-1].append(line)
+        for number, lines in enumerate(groups, 1):
+            box = (min(l.bbox[0] for l in lines), min(l.bbox[1] for l in lines),
+                   max(l.bbox[2] for l in lines), max(l.bbox[3] for l in lines))
+            blocks.append(dataclasses.replace(b, block_id=f"{b.block_id}_s{number}",
+                          lines=tuple(lines), text="\n".join(l.text for l in lines), bbox=box))
+    return dataclasses.replace(pg, blocks=tuple(blocks))
+
+
 def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayout, ...]:
     """Protect captions/footnotes/formulas first, then classify noise & text-layer health."""
     if not pages:
@@ -1072,7 +1108,7 @@ def classify_page_noise_and_roles(pages: Sequence[PageLayout]) -> tuple[PageLayo
                 role = "footnote"
             elif blk.block_id in line_num_ids:
                 role = "line_number"
-            elif abs(blk.rotation) in (90, 270) or (
+            elif (abs(blk.rotation) in (90, 270) and (x1n <= 0.12 or x0n >= 0.88)) or (
                 bh > 3.0 * max(1.0, bw) and (x1n <= 0.10 or x0n >= 0.90) and len(txt) >= 4
             ):
                 role = "margin_stamp"
@@ -1334,31 +1370,140 @@ def xy_cut_order(
     return ordered
 
 
-def build_document_relations(pages: Sequence[PageLayout]) -> tuple[dict[str, Any], ...]:
-    """Build non-destructive DAG relations: caption_of, footnote_of, cross_page_continuation."""
+def _recover_borderless(pg: PageLayout) -> PageLayout:
+    """Recover caption-adjacent aligned rows, requiring repeated column starts."""
+    tables = list(pg.tables)
+    for note in pg.blocks:
+        if note.role != "caption" or not _TABLE_CAPTION_RE.match(note.text):
+            continue
+        x0, top, x1, bottom = note.bbox
+        if any(_interval_overlap(x0, x1, *t.bbox[::2]) > 0 and
+               max(top-t.bbox[3], t.bbox[1]-bottom) < .14*pg.height for t in tables):
+            continue
+        pad = min(.08 * pg.width, .25 * (x1-x0))
+        words = [w for w in pg.words if x0-pad <= w.bbox[0] and w.bbox[2] <= x1+pad and not w.rotation]
+        for direction in (-1, 1):
+            candidates = [w for w in words if (w.bbox[3] <= top if direction < 0 else w.bbox[1] >= bottom)]
+            rows = _cluster_words_into_lines(candidates)[::direction]
+            aligned = []
+            last = top if direction < 0 else bottom
+            for row in rows:
+                y0, y1 = min(w.bbox[1] for w in row), max(w.bbox[3] for w in row)
+                if abs(last - (y1 if direction < 0 else y0)) > max(10, 1.2*(y1-y0)):
+                    break
+                cells = [[]]
+                for w in row:
+                    if cells[-1] and w.bbox[0]-cells[-1][-1].bbox[2] >= max(6, .75*w.font_size):
+                        cells.append([])
+                    cells[-1].append(w)
+                if len(cells) < 2:
+                    break
+                boxes = [_make_text_line(c) for c in cells]
+                if aligned and any(abs(a.bbox[0]-b.bbox[0]) > 4 for a,b in zip(boxes[:2],aligned[0][:2])):
+                    break
+                aligned.append(boxes)
+                last = y0 if direction < 0 else y1
+            if len(aligned) < 3:
+                continue
+            aligned = aligned[::direction]
+            n = max(map(len, aligned))
+            def bounds(items):
+                return (min(c.bbox[0] for c in items), min(c.bbox[1] for c in items),
+                        max(c.bbox[2] for c in items), max(c.bbox[3] for c in items))
+            cols = tuple(bounds([row[i] for row in aligned if i < len(row)]) for i in range(n))
+            if any(a[2] > b[0] for a,b in zip(cols,cols[1:])):
+                continue
+            tables.append(TableSnapshot(pg.page,pg.physical_page_id,bounds([c for row in aligned for c in row]),cols,
+                tuple(tuple(c.text for c in row)+("",)*(n-len(row)) for row in aligned),
+                cell_boxes=tuple(tuple(c.bbox for c in row) for row in aligned), page_width=pg.width,
+                page_height=pg.height, table_index=len(tables), extraction_method="borderless_aligned",
+                header_row_count_hint=0))
+            break
+    return dataclasses.replace(pg, tables=tuple(tables))
+
+
+def _assign_captions(pg: PageLayout) -> PageLayout:
+    """Resolve caption ownership once, after candidate fusion and before stitching."""
+    if not pg.tables:
+        return pg
+    notes = [b for b in pg.blocks if _TABLE_CAPTION_RE.match(b.text.strip())]
+    if not notes:
+        return pg
+    edges = []
+    for i, table in enumerate(pg.tables):
+        x0, top, x1, bottom = table.bbox
+        for j, note in enumerate(notes):
+            a, y0, b, y1 = note.bbox
+            overlap = _interval_overlap(x0, x1, a, b) / max(1, min(x1-x0, b-a))
+            gap = max(top-y1, y0-bottom)
+            if overlap < .35 or not -2 <= gap <= .14 * pg.height:
+                continue
+            low, high = (bottom, y0) if y0 >= bottom-2 else (y1, top)
+            if any(low <= (other.bbox[1]+other.bbox[3])/2 <= high
+                   and _interval_overlap(x0, x1, other.bbox[0], other.bbox[2]) > .3*(x1-x0)
+                   for other in pg.tables if other is not table):
+                continue
+            if any(low+1 < block.bbox[1] and block.bbox[3] < high-1
+                   and _interval_overlap(a, b, block.bbox[0], block.bbox[2]) > 0
+                   and (len(block.text) > 80 or block.role == "caption") for block in pg.blocks):
+                continue
+            edges.append((max(0, gap) + (1-overlap)*20, i, j))
+    # Prefer lower-cost links, but do not let one table consume the only
+    # reachable caption of its neighbour when it has a viable alternative.
+    options = defaultdict(list)
+    for cost, i, j in sorted(edges):
+        options[i].append(j)
+    owners = {}
+
+    def assign(i, seen):
+        for j in options[i]:
+            if j not in owners:
+                owners[j] = i
+                return True
+        for j in options[i]:
+            if j not in seen:
+                seen.add(j)
+                if assign(owners[j], seen):
+                    owners[j] = i
+                    return True
+        return False
+
+    for i in sorted(options, key=lambda i: len(options[i])):
+        assign(i, set())
+    assigned = {i: notes[j] for j, i in owners.items()}
+    tables = []
+    for i, table in enumerate(pg.tables):
+        note = assigned.get(i)
+        if note:
+            caption = note.text.strip()
+            label = _TABLE_LABEL_RE.search(caption)
+            unit = _UNIT_IN_TEXT_RE.search(caption)
+            table = dataclasses.replace(table, caption=caption, caption_id=note.block_id,
+                table_label=normalize_text(label.group(1) or label.group(2)) if label else None,
+                unit_hint=unit.group(1) if unit else None)
+        elif _TABLE_CAPTION_RE.match(table.caption):
+            table = dataclasses.replace(table, caption="", table_label=None, unit_hint=None)
+        tables.append(table)
+    return dataclasses.replace(pg, tables=tuple(tables))
+
+
+def build_document_relations(pages: Sequence[PageLayout], table_ids=None) -> tuple[dict[str, Any], ...]:
+    """Use the same physical-to-logical mapping as the rendered table stream."""
     relations: list[dict[str, Any]] = []
     for pg in pages:
-        captions = [b for b in pg.blocks if b.role == "caption"]
-        for cap in captions:
-            best_target: str | None = None
-            best_dist = float("inf")
-            for tbl in pg.tables:
-                dist = min(abs(tbl.bbox[1] - cap.bbox[3]), abs(cap.bbox[1] - tbl.bbox[3]))
-                if _interval_overlap(cap.bbox[0], cap.bbox[2], tbl.bbox[0] - 25.0, tbl.bbox[2] + 25.0) > 0 and dist < best_dist:
-                    best_dist = dist
-                    best_target = f"p{pg.page}_t{tbl.table_index}"
-            for img in pg.images:
-                dist = min(abs(img.bbox[1] - cap.bbox[3]), abs(cap.bbox[1] - img.bbox[3]))
-                if _interval_overlap(cap.bbox[0], cap.bbox[2], img.bbox[0] - 25.0, img.bbox[2] + 25.0) > 0 and dist < best_dist:
-                    best_dist = dist
-                    best_target = img.image_id
-            if best_target is not None:
-                relations.append({
-                    "type": "caption_of",
-                    "source_id": cap.block_id,
-                    "target_id": best_target,
-                    "page": pg.page,
-                })
+        for tbl in pg.tables:
+            if tbl.caption_id:
+                target = (table_ids or {}).get((pg.page, tbl.table_index), f"p{pg.page}_t{tbl.table_index}")
+                relations.append({"type": "caption_of", "source_id": tbl.caption_id,
+                                  "target_id": target, "page": pg.page})
+        for cap in pg.blocks:
+            if cap.role != "caption" or not _FIGURE_CAPTION_RE.match(cap.text):
+                continue
+            candidates = [(min(abs(img.bbox[1]-cap.bbox[3]), abs(img.bbox[3]-cap.bbox[1])), img.image_id)
+                          for img in pg.images if _interval_overlap(cap.bbox[0],cap.bbox[2],img.bbox[0],img.bbox[2]) > 0]
+            if candidates and min(candidates)[0] <= .14 * pg.height:
+                relations.append({"type":"caption_of", "source_id":cap.block_id,
+                                  "target_id":min(candidates)[1], "page":pg.page})
 
         footnotes = [b for b in pg.blocks if b.role == "footnote"]
         body_blocks = [b for b in pg.blocks if b.role == "body"]
@@ -1481,7 +1626,7 @@ def _find_caption_and_body_context(
     overlapping_above = [
         b for b in above_blocks
         if _interval_overlap(tx0 - 20.0, tx1 + 20.0, b.bbox[0], b.bbox[2]) > 0
-        or (b.bbox[2] - b.bbox[0]) >= 0.55 * (tx1 - tx0)
+
     ]
     recent_above = overlapping_above[-4:]
     section_text = "\n".join(b.text for b in recent_above)
@@ -1491,7 +1636,7 @@ def _find_caption_and_body_context(
     max_cap_gap = 0.14 * max(1.0, page_height)
     for b in reversed(recent_above):
         btxt = b.text.strip()
-        if _TABLE_CAPTION_RE.match(btxt) and (ty0 - b.bbox[3]) <= max_cap_gap:
+        if _TABLE_CAPTION_RE.match(btxt) and -2 <= (ty0 - b.bbox[3]) <= max_cap_gap:
             caption = btxt
             m = _TABLE_LABEL_RE.search(caption)
             if m:
@@ -1625,6 +1770,8 @@ def extract_booktabs_tables_from_page(
                     (
                         b.role == "body"
                         and len(b.text.strip()) >= 80
+                        and not any(len(re.findall(r"\d+(?:\.\d+)?", line)) >= 2 for line in b.text.splitlines())
+                        and not all(len(line) < 50 for line in b.text.splitlines())
                         and prev[1] + 2.0 < b.bbox[1] < b.bbox[3] < r[1] - 2.0
                     )
                     or (
@@ -1719,16 +1866,36 @@ def extract_booktabs_tables_from_page(
         else:
             header_idx_end = 1 if len(frag_lines) >= 2 else 0
 
+        # In multi-level headers, a partial rule may separate the last
+        # subheader from data. Never skip past a row of observations.
+        for ri, fragments in enumerate(frag_lines[:5]):
+            measurements = sum(bool(re.fullmatch(r"[+−-]?(?:\d+(?:\.\d+)?|\.\d+)%?", f.text.strip()))
+                               for f in fragments)
+            if measurements or any(re.match(r"^\d+\.\d+\s*[*†‡]", f.text) for f in fragments):
+                if measurements >= 2 and ri > header_idx_end and any(
+                    line_ys[ri-1] < y < line_ys[ri] and
+                    _interval_overlap(tx0, tx1, x0, x1) >= .25 * (tx1-tx0)
+                    for x0,y,x1 in merged_rules
+                ):
+                    mid_y = (line_ys[ri-1] + line_ys[ri]) / 2
+                    header_idx_end = ri
+                break
+
         # Project leaf columns from data lines (below midrule) so spanning headers don't bridge gaps
         proj_lines = frag_lines[header_idx_end:] if header_idx_end < len(frag_lines) else frag_lines
         if not proj_lines:
             proj_lines = frag_lines
         # Exclude single-fragment wide subheader lines when discovering leaf columns
+        dense_grid = any(len(row) >= 6 for row in proj_lines)
         col_proj_ivs = [
             (f.bbox[0], f.bbox[2])
             for fl in proj_lines
             if len(fl) >= 2
             for f in fl
+            # A spanning comment stays in the matrix but must not join
+            # all underlying numeric columns into one interval.
+            if not (dense_grid and f.bbox[2]-f.bbox[0] > .32*(tx1-tx0)
+                    and len(f.text.split()) >= 4)
         ]
         if not col_proj_ivs:
             col_proj_ivs = [(f.bbox[0], f.bbox[2]) for fl in frag_lines for f in fl]
@@ -1762,7 +1929,7 @@ def extract_booktabs_tables_from_page(
                 ]
                 covered = [
                     c_idx for c_idx, ov in t_overlaps
-                    if ov >= 6.0 and (ov / frag_w) >= 0.20
+                    if ov >= 6.0 and ((ov / frag_w) >= 0.20 or (ov / max(1, territories[c_idx][1]-territories[c_idx][0])) >= 0.70)
                 ]
                 if not covered:
                     fc = (fx0 + fx1) / 2.0
@@ -2117,6 +2284,8 @@ def _classify_scientific_heading(
     allow_unnumbered_font_fallback: bool = True,
 ) -> tuple[int, str] | None:
     """Detect section level and kind using numbering grammar + relative typography."""
+    if block.health_status == "corrupted" or abs(block.rotation) in (90, 270):
+        return None
     if block.role in (
         "running_header", "running_footer", "line_number",
         "margin_stamp", "footnote", "caption", "display_formula", "table",
@@ -2143,6 +2312,8 @@ def _classify_scientific_heading(
         dot_depth = m.group(1).count(".") + 1
         return (min(3, dot_depth), "appendix")
 
+    if block.is_bold and (m := re.match(r"^([A-Z](?:\.\d+)+)\s+\S", text)):
+        return min(4, 1 + m.group(1).count(".")), "subsection"
     if m := _CN_CHAPTER_RE.match(text):
         return (1, "section")
     if m := _CN_SECTION_RE.match(text):
@@ -2243,6 +2414,10 @@ def build_scientific_section_index(
     for pg in ordered_pages:
         h = pg.height or 1.0
         fig_tbl_boxes: list[BBox] = [im.bbox for im in pg.images] + [tb.bbox for tb in pg.tables]
+        # Vector diagrams can contain large text but no embedded image.
+        # Local clusters of short rotated labels below a heading-like label
+        # provide evidence without suppressing the real appendix heading.
+        rotated = [b for b in pg.blocks if abs(b.rotation) in (90, 270) and len(b.text) < 50]
         pg_combined_text = pg.raw_text or "\n".join(b.text for b in pg.blocks if b.role not in ("running_header", "running_footer"))
         if is_toc_page(pg_combined_text):
             raw_entries.append((pg.page, 1, "Table of Contents", "toc", "toc_page_detector", "Table of Contents", None))
@@ -2260,6 +2435,9 @@ def build_scientific_section_index(
         for blk in pg.blocks:
             is_first_top = pg.page == 1 and (blk.bbox[1] / h) <= 0.35
             in_fig_or_tbl = _block_inside_any_box(blk.bbox, fig_tbl_boxes)
+            if len(pg.vector_lines) >= 10 and len(rotated) >= 5:
+                near = sum(1 for b in rotated if -10 <= b.bbox[1] - blk.bbox[3] <= 0.12 * h)
+                in_fig_or_tbl |= near >= 4 and blk.avg_font_size > 1.5 * body_size
             in_author_zone = pg.page == 1 and seen_doc_title and not seen_structural_section and (blk.bbox[1] / h) <= 0.35
             cls = _classify_scientific_heading(
                 blk,
@@ -2301,7 +2479,7 @@ def build_scientific_section_index(
 
     seen: set[tuple[int, str]] = set()
     deduped: list[tuple[int, int, str, str, str, str, str | None]] = []
-    for item in sorted(raw_entries, key=lambda x: (x[0], x[4] != "heading_font_cluster", x[1])):
+    for item in sorted(raw_entries, key=lambda x: (x[0], x[4] != "heading_font_cluster")):
         key = (item[0], normalize_text(_strip_sec_prefix(item[2])) or normalize_text(item[2]))
         if key in seen:
             continue
@@ -2583,6 +2761,8 @@ class _HtmlTableRoundtripParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[list[str]] = []
+        self.spans = []
+        self.filled = set()
         self._in_row = False
         self._in_cell = False
         self._cur_cell: list[str] = []
@@ -2592,6 +2772,20 @@ class _HtmlTableRoundtripParser(HTMLParser):
             self._in_row = True
             self.rows.append([])
         elif tag in ("th", "td") and self._in_row:
+            props = dict(attrs)
+            r, c = len(self.rows)-1, len(self.rows[-1])
+            while (r,c) in self.filled:
+                self.rows[-1].append("")
+                c += 1
+            rs, cs = int(props.get("rowspan", 1)), int(props.get("colspan", 1))
+            if not (1 <= rs <= 1000 and 1 <= cs <= 1000):
+                raise ValueError("invalid span")
+            self.spans.append((r,c,rs,cs))
+            for i in range(r,r+rs):
+                for j in range(c,c+cs):
+                    if (i,j) in self.filled:
+                        raise ValueError("overlapping span")
+                    self.filled.add((i,j))
             self._in_cell = True
             self._cur_cell = []
 
@@ -2656,16 +2850,21 @@ def _table_to_html(
     return "".join(parts)
 
 
-def _verify_html_table_roundtrip(html_str: str, expected_rows: Sequence[Sequence[str | None]]) -> bool:
+def _verify_html_table_roundtrip(html_str: str, expected_rows: Sequence[Sequence[str | None]], cells=None) -> bool:
     parser = _HtmlTableRoundtripParser()
     try:
         parser.feed(html_str)
         parser.close()
     except Exception:
         return False
-    expected_tokens = Counter(clean_cell(c) for r in expected_rows for c in r if clean_cell(c))
-    parsed_tokens = Counter(clean_cell(c) for r in parser.rows for c in r if clean_cell(c))
-    return expected_tokens == parsed_tokens
+    if cells is not None and parser.spans != [(c.get("row"),c.get("column"),c.get("rowspan"),c.get("colspan")) for c in cells]:
+        return False
+    expected = [[clean_cell(c) for c in row] for row in expected_rows]
+    width = max(map(len, expected), default=0)
+    if len(parser.filled) != width * len(expected) or len(expected) != len(parser.rows):
+        return False
+    return all(len(row) <= width and [clean_cell(x) for x in row]+[""]*(width-len(row)) == exp+[""]*(width-len(exp))
+               for row,exp in zip(parser.rows,expected))
 
 
 def build_table_cell_matrix(
@@ -2922,6 +3121,8 @@ def _extract_header_and_data_rows(
     while first_nonempty < len(projected) and all(not c for c in projected[first_nonempty]):
         first_nonempty += 1
 
+    if snapshot.header_row_count_hint == 0:
+        return (), tuple(projected), tuple(range(len(projected)))
     if snapshot.header_row_count_hint is not None and snapshot.header_row_count_hint > 0:
         header_end = min(len(projected), snapshot.header_row_count_hint)
         if header_end > first_nonempty:
@@ -3161,17 +3362,22 @@ class ScientificTableStitcher:
             tbls = working_pages.get(p, [])
             if len(tbls) < 2:
                 continue
+            # Detection is y-major. A right-column continuation is typically
+            # encountered before its left-column parent in that order.
             i = 0
-            while i < len(tbls) - 1:
-                t_left, t_right = tbls[i], tbls[i + 1]
+            while i < len(tbls):
+                t_left = tbls[i]
                 pw = t_left.page_width or 1.0
                 ph = t_left.page_height or 1.0
                 if (
                     t_left.bbox[2] <= 0.53 * pw
-                    and t_right.bbox[0] >= 0.47 * pw
                     and (t_left.bbox[3] / ph) >= PREV_BOTTOM_Y_MIN
-                    and (t_right.bbox[1] / ph) <= NEXT_TOP_Y_MAX
                 ):
+                    choices = [(j, t) for j, t in enumerate(tbls) if j != i
+                               and t.bbox[0] >= .47*pw and t.bbox[1] <= NEXT_TOP_Y_MAX * ph]
+                else:
+                    choices = []
+                for j, t_right in choices:
                     dec, payload = self._evaluate_pair(
                         t_left, t_right, sections,
                         failed_pages=failed_pages, inherited_chain=None,
@@ -3189,7 +3395,8 @@ class ScientificTableStitcher:
                             header_row_count_hint=len(payload["effective_header_rows"]),
                         )
                         tbls[i] = merged_cc
-                        tbls.pop(i + 1)
+                        tbls.pop(j)
+                        i -= int(j < i)
                         same_page_chains.append({
                             "root_page": p,
                             "root_table_index": t_left.table_index,
@@ -3208,7 +3415,7 @@ class ScientificTableStitcher:
                             "removed_duplicate_rows": payload["removed_duplicate_rows"],
                             "post_checks": dec.post_checks,
                         })
-                        continue
+                        break
                 i += 1
 
         for idx in range(len(sorted_pages) - 1):
@@ -3328,6 +3535,7 @@ class ScientificTableStitcher:
                 extraction_method=root_snap.extraction_method,
                 header_row_count_hint=len(chain["header_rows"]),
                 spans=root_snap.spans,
+                caption_id=root_snap.caption_id,
                 row_source_pages=tuple(
                     (rp.source_page, rp.physical_page_id, rp.source_table_index, rp.source_row_index, rp.row_bbox)
                     for rp in chain["row_provenance"]
@@ -4075,9 +4283,9 @@ class PdfRenderSession:
         self._closed = False
 
     @classmethod
-    def open(cls, path: Path) -> PdfRenderSession:
+    def open(cls, path: Path, password: str = "") -> PdfRenderSession:
         import pypdfium2 as pdfium  # type: ignore[import-not-found]
-        return cls(path, pdfium.PdfDocument(str(path)))
+        return cls(path, pdfium.PdfDocument(str(path), password=password or None))
 
     def __enter__(self) -> PdfRenderSession:
         return self
@@ -4161,6 +4369,7 @@ class TesseractOcrEngine:
     def __init__(self, binary_path: str | Path | None = None, *, lang: str = "chi_sim+eng", dpi: int = 200) -> None:
         self._binary = str(binary_path) if binary_path is not None else shutil.which("tesseract")
         self._lang = lang
+        self._languages_checked = False
         self._dpi = dpi
 
     def is_available(self) -> bool:
@@ -4183,6 +4392,19 @@ class TesseractOcrEngine:
         except Exception as exc:
             return OcrPage(page=page, text="", failure_reason=f"ocr_render_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
 
+        if not self._languages_checked:
+            try:
+                langs = subprocess.run([self._binary, "--list-langs"], capture_output=True, text=True,
+                                       encoding="utf-8", errors="replace", timeout=min(2., timeout_seconds))
+                available = set(langs.stdout.splitlines())
+                if langs.returncode == 0:
+                    self._lang = "+".join(l for l in self._lang.split("+") if l in available)
+                self._languages_checked = True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if not self._lang:
+            return OcrPage(page=page, text="", failure_reason="ocr_languages_missing",
+                           engine_name=self.name, region_bbox=region_bbox)
         with tempfile.TemporaryDirectory(prefix="sci_ocr_") as tmp_dir:
             img_path = Path(tmp_dir) / f"p{page}.png"
             pil_img.save(img_path, format="PNG")
@@ -4259,6 +4481,11 @@ class RapidOcrEngine:
             pil_img = _render_pdf_region_pil(path, page, dpi=self._dpi, region_bbox=region_bbox, render_session=render_session)
             result, _ = self._runner(np.asarray(pil_img))
         except Exception as exc:
+            fallback = TesseractOcrEngine(dpi=self._dpi)
+            remaining = timeout_seconds - (time.perf_counter() - started)
+            if fallback.is_available() and remaining > 0:
+                return fallback.recognize(path, page, timeout_seconds=remaining, region_bbox=region_bbox,
+                                          render_session=render_session)
             return OcrPage(page=page, text="", failure_reason=f"ocr_execution_failed:{type(exc).__name__}", engine_name=self.name, region_bbox=region_bbox)
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -4320,22 +4547,19 @@ def run_selective_ocr_shadow(
     render_sess: PdfRenderSession | None = None
     if getattr(engine, "_supports_render_session", False) and importlib.util.find_spec("pypdfium2"):
         try:
-            render_sess = PdfRenderSession.open(path)
+            render_sess = PdfRenderSession.open(path, getattr(engine, "_password", ""))
         except Exception:
             render_sess = None
     try:
         with _SINGLE_WORKER_LOCK:
             for page_num, bbox in deduped:
+                capped = (len(page_budget_used) >= MAX_OCR_PAGES if bbox is None
+                          else region_count >= MAX_OCR_REGIONS)
                 if bbox is None:
-                    if page_num not in page_budget_used and len(page_budget_used) >= MAX_OCR_PAGES:
-                        continue
                     page_budget_used.add(page_num)
                 else:
-                    if region_count >= MAX_OCR_REGIONS:
-                        continue
                     region_count += 1
-
-                if budget is not None and not budget.can_afford_ocr():
+                if capped or (budget is not None and not budget.can_afford_ocr()):
                     results.append(
                         OcrPage(
                             page=page_num,
@@ -4491,7 +4715,8 @@ def _inspect_pdf_document_once(
         return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", "", 0, "file_not_found"), {}, ()
     sha = _file_sha256(path)
     try:
-        header = path.read_bytes()[:1024]
+        with path.open("rb") as stream:
+            header = stream.read(1024)
         if b"%PDF-" not in header:
             return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "missing_pdf_header"), {}, ()
     except OSError as exc:
@@ -4544,17 +4769,21 @@ def _inspect_pdf_document_once(
             doc = fitz.open(str(path))
             try:
                 n_pages = len(doc)
-                if doc.needs_pass:
-                    if not doc.authenticate(password):
-                        auth = "PASSWORD_REQUIRED" if not password else "PASSWORD_INVALID"
-                        return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower()), {}, ()
-                    perms = int(getattr(doc, "permissions", -1))
-                    extract_ok = bool(perms & int(getattr(fitz, "PDF_PERM_COPY", 16))) if perms >= 0 else True
-                    if not extract_ok:
-                        return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "DENIED", "ALLOWED", "permission_denied", sha, n_pages, "extract_permission_denied"), {}, ()
-                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages), {}, ()
-                if doc.is_encrypted:
-                    return PreflightReport("UNLOCKED_EMPTY_USER_PASSWORD", "ALLOWED", "ALLOWED", "owner_restricted_opened", sha, n_pages), {}, ()
+                locked = doc.needs_pass
+                auth_code = doc.authenticate(password) if locked else 0
+                if locked and not auth_code:
+                    auth = "PASSWORD_REQUIRED" if not password else "PASSWORD_INVALID"
+                    return PreflightReport(auth, "DENIED", "DENIED", "encrypted_password_required", sha, 0, auth.lower()), {}, ()
+                # Empty-password encrypted documents can open without needs_pass.
+                # PDF permissions are signed bit masks, including negative values.
+                encrypted = locked or bool((doc.metadata or {}).get("encryption"))
+                if encrypted or not (doc.permissions & fitz.PDF_PERM_COPY):
+                    owner = bool(auth_code & 4)
+                    allowed = owner or bool(doc.permissions & fitz.PDF_PERM_COPY)
+                    auth = "UNLOCKED_OWNER_PASSWORD" if owner else (
+                        "UNLOCKED_USER_PASSWORD" if password else "UNLOCKED_EMPTY_USER_PASSWORD")
+                    return PreflightReport(auth, "ALLOWED" if allowed else "DENIED", "UNKNOWN",
+                        "owner_restricted_opened" if allowed else "permission_denied", sha, n_pages), {}, ()
                 if n_pages == 0:
                     return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, "zero_pages"), {}, ()
                 return PreflightReport("UNENCRYPTED", "ALLOWED", "ALLOWED", "readable", sha, n_pages), {}, ()
@@ -4563,7 +4792,7 @@ def _inspect_pdf_document_once(
         except Exception as exc:
             return PreflightReport("CORRUPT_PDF", "DENIED", "DENIED", "unreadable_pdf", sha, 0, f"fitz_open_failed:{type(exc).__name__}"), {}, ()
 
-    return PreflightReport("UNENCRYPTED", "UNKNOWN", "UNKNOWN", "readable", sha, 0), {}, ()
+    return PreflightReport("CORRUPT_PDF", "UNKNOWN", "UNKNOWN", "unreadable_pdf", sha, 0, "permission_backend_missing"), {}, ()
 
 
 def preflight_pdf(path: Path | str, *, password: str = "") -> PreflightReport:
@@ -4592,6 +4821,7 @@ def _group_words_to_blocks(
     page_width: float,
     page_height: float,
     extraction_method: str,
+    rules: Sequence[VectorLine] = (),
 ) -> tuple[TextBlock, ...]:
     """Assemble page words into geometric paragraph blocks cleanly respecting column gutters."""
     vis_lines = _cluster_words_into_lines(words)
@@ -4600,12 +4830,30 @@ def _group_words_to_blocks(
 
     # Split a visual line at wide horizontal column gutters BEFORE forming paragraphs
     gutter_thresh = max(14.0, 0.03 * max(1.0, page_width))
+    # A narrow gutter is credible only when both sides carry text on
+    # several distinct lines. Ordinary word spaces and wide headings survive.
+    gaps = []
+    for row, line in enumerate(vis_lines):
+        for left, right in zip(line, line[1:]):
+            lo, hi = left.bbox[2], right.bbox[0]
+            if (hi - lo >= max(7, 0.8 * min(left.font_size, right.font_size))
+                    and lo - line[0].bbox[0] >= 0.16 * page_width
+                    and line[-1].bbox[2] - hi >= 0.16 * page_width):
+                gaps.append((row, lo, hi))
+    gutters = {round((lo + hi) / 2, 2) for _, lo, hi in gaps if hi - lo < gutter_thresh
+               and len({i for i, a, b in gaps if a + 2 <= (lo + hi) / 2 <= b - 2}) >= 3}
+    barriers = [(min(r.x0, r.x1), r.y0, max(r.x0, r.x1)) for r in rules
+                if r.is_horizontal and abs(r.x1 - r.x0) >= max(60, 0.16 * page_width)]
     line_segments: list[TextLine] = []
     for ln in vis_lines:
         seg_start = 0
         for i in range(len(ln) - 1):
-            if (
+            heading_prefix = (i == seg_start and ln[i].is_bold and ln[i+1].is_bold
+                              and re.fullmatch(r"(?:[A-Z]|[0-9]+)(?:\.[0-9]+)*\.?", ln[i].text)
+                              and ln[i+1].bbox[0] - ln[i].bbox[2] <= 1.6 * ln[i].font_size)
+            if not heading_prefix and (
                 ln[i + 1].bbox[0] - ln[i].bbox[2] >= gutter_thresh
+                or any(ln[i].bbox[2] + 2 <= x <= ln[i+1].bbox[0] - 2 for x in gutters)
                 or abs(ln[i + 1].rotation - ln[i].rotation) > 15.0
             ):
                 part = ln[seg_start : i + 1]
@@ -4626,6 +4874,12 @@ def _group_words_to_blocks(
             dy = seg.bbox[1] - prev.bbox[3]
             if -0.3 * line_h <= dy <= 0.9 * line_h and seg.rotation == prev.rotation:
                 ov = _interval_overlap(prev.bbox[0], prev.bbox[2], seg.bbox[0], seg.bbox[2])
+                if any(prev.bbox[3] - 1 <= y <= seg.bbox[1] + 1 and
+                       x0 <= seg_xc <= x1 for x0, y, x1 in barriers):
+                    continue
+                if seg.is_bold and ((_ARABIC_HEADING_RE.match(seg.text) and _ARABIC_HEADING_RE.match(prev.text))
+                                    or re.match(r"^[A-Z]\.\d+(?:\s|$)", seg.text)):
+                    continue
                 if ov > 0.0:
                     vert_cands.append(blk_lines)
         placed = False
@@ -4687,9 +4941,28 @@ def _make_text_line(words: Sequence[WordBox]) -> TextLine:
     return TextLine(text=text, bbox=(bx0, by0, bx1, by1), font_size=avg_sz, is_bold=bold, rotation=rot)
 
 
-def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
+def _fitz_word_label(text, spans, x0, x1):
+    """Retain a word boundary for lowered, smaller alphabetic qualifiers.
+
+    MuPDF words may join a label and its subscript even though the underlying
+    spans are distinct. Leave numeric indices, ordinary styling and CJK alone.
+    """
+    for left, right in zip(spans, spans[1:]):
+        a, b = left["text"].split(), right["text"].split()
+        if not a or not b or a[-1] + b[0] != text:
+            continue
+        size = left["size"]
+        if (x0 < right["bbox"][0] < x1 and right["size"] <= 0.80 * size
+                and left.get("origin") and right.get("origin")
+                and right["origin"][1] - left["origin"][1] >= 0.08 * size
+                and re.fullmatch(r"[A-Za-z]{2,}", a[-1]) and re.fullmatch(r"[A-Za-z]{2,}", b[0])):
+            return a[-1] + " " + b[0]
+    return text
+
+
+def _extract_pages_with_fitz(path: Path, *, password: str = "", precomputed_font_risks=None) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
     import fitz  # type: ignore[import-not-found]
-    font_risks = _inspect_pdf_font_tounicode_risk(path, password=password)
+    font_risks = precomputed_font_risks if precomputed_font_risks is not None else _inspect_pdf_font_tounicode_risk(path, password=password)
     doc = fitz.open(str(path))
     try:
         if doc.needs_pass:
@@ -4700,6 +4973,11 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
             pw, ph = float(page.rect.width), float(page.rect.height)
             pid = f"pdf-page-{idx:06d}"
             obj_id = f"pdfobj:{page.xref}" if getattr(page, "xref", None) else f"page:{idx}"
+            rotation = page.rotation
+            # Text, images and drawings are returned in unrotated coordinates.
+            # Work in that frame; rotate the complete layout for page display.
+            def visible(box):
+                return tuple(fitz.Rect(box) * page.rotation_matrix) if rotation else tuple(box)
             raw_dict = page.get_text("dict")
             blocks: list[TextBlock] = []
             words: list[WordBox] = []
@@ -4712,7 +4990,7 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
                 if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
                     continue
                 if btype == 1:
-                    images.append(ImageRegion(f"p{idx:04d}-img{len(images)+1:04d}", idx, pid, bbox, int(b.get("width", 0)), int(b.get("height", 0))))
+                    images.append(ImageRegion(f"p{idx:04d}-img{len(images)+1:04d}", idx, pid, visible(bbox), int(b.get("width", 0)), int(b.get("height", 0))))
                     continue
                 if btype != 0:
                     continue
@@ -4737,7 +5015,7 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
                     bold = any(s.is_bold for s in spans if s.text.strip())
                     dir_v = ln.get("dir", (1.0, 0.0))
                     rot = 90.0 if abs(dir_v[1]) > abs(dir_v[0]) else 0.0
-                    tlines.append(TextLine(ltxt, lb, avg_sz, bold, False, rot, spans[0].font_name if spans else "", tuple(spans)))
+                    tlines.append(TextLine(ltxt, visible(lb), avg_sz, bold, False, rot, spans[0].font_name if spans else "", tuple(spans)))
                 if not tlines:
                     continue
                 blk_counter += 1
@@ -4749,7 +5027,7 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
                         block_id=f"p{idx:04d}-b{blk_counter:04d}",
                         page=idx,
                         physical_page_id=pid,
-                        bbox=bbox,
+                        bbox=visible(bbox),
                         text="\n".join(l.text for l in tlines),
                         lines=tuple(tlines),
                         avg_font_size=avg_sz,
@@ -4760,10 +5038,22 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
                     )
                 )
 
+            # Word block IDs exclude some image blocks in certain MuPDF versions.
+            line_by_id = {(b.get("number", bi), li): ln
+                          for bi, b in enumerate(raw_dict.get("blocks", []))
+                          for li, ln in enumerate(b.get("lines", []))}
             for w_item in page.get_text("words"):
                 wx0, wy0, wx1, wy1, wtxt = float(w_item[0]), float(w_item[1]), float(w_item[2]), float(w_item[3]), str(w_item[4])
                 if wtxt.strip():
-                    words.append(WordBox(wtxt, (wx0, wy0, wx1, wy1)))
+                    ln = line_by_id.get((w_item[5], w_item[6]), {})
+                    item_spans = ln.get("spans", [])
+                    direction = ln.get("dir", (1,0))
+                    if abs(direction[1]) < .5:
+                        wtxt = _fitz_word_label(wtxt, item_spans, wx0, wx1)
+                    words.append(WordBox(wtxt, visible((wx0, wy0, wx1, wy1)),
+                        float(item_spans[0]["size"]) if item_spans else 10.0,
+                        any(sp.get("flags",0) & 16 for sp in item_spans),
+                        (rotation + (90 if abs(direction[1]) > .5 else 0)) % 180))
 
             vlines: list[VectorLine] = []
             for drw in page.get_drawings():
@@ -4777,6 +5067,8 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
                         if rect.height <= 3.5 or rect.width <= 3.5:
                             vlines.append(VectorLine(float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)))
 
+            if rotation:
+                vlines = [VectorLine(*visible((min(l.x0,l.x1),min(l.y0,l.y1),max(l.x0,l.x1),max(l.y0,l.y1)))) for l in vlines]
             pg_layout = PageLayout(
                 page=idx, physical_page_id=pid, width=pw, height=ph,
                 blocks=tuple(blocks), words=tuple(words), vector_lines=tuple(vlines),
@@ -4868,8 +5160,6 @@ def _extract_pages_with_pdfplumber(
                 rot = 90.0 if w.get("upright") is False else 0.0
                 words.append(WordBox(str(w["text"]), (float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"])), sz, is_bold, rot))
 
-            blocks = _group_words_to_blocks(words, page=idx, physical_page_id=pid, page_width=pw, page_height=ph, extraction_method="pdfplumber_layout")
-
             vlines: list[VectorLine] = []
             for ln in getattr(page, "lines", []) or []:
                 vlines.append(VectorLine(float(ln["x0"]), float(ln["top"]), float(ln["x1"]), float(ln["bottom"])))
@@ -4878,6 +5168,8 @@ def _extract_pages_with_pdfplumber(
                 if rh <= 3.5 or rw <= 3.5:
                     vlines.append(VectorLine(float(rc["x0"]), float(rc["top"]), float(rc["x1"]), float(rc["bottom"])))
 
+            blocks = _group_words_to_blocks(words, page=idx, physical_page_id=pid, page_width=pw,
+                                            page_height=ph, extraction_method="pdfplumber_layout", rules=vlines)
             images: list[ImageRegion] = []
             for img in getattr(page, "images", []) or []:
                 ib = (float(img["x0"]), float(img["top"]), float(img["x1"]), float(img["bottom"]))
@@ -5011,41 +5303,35 @@ def _extract_pages_with_pypdf(
         obj_id = f"pdfobj:{page.indirect_reference.idnum}" if getattr(page, "indirect_reference", None) else f"page:{idx}"
         raw = page.extract_text() or ""
         blocks: list[TextBlock] = []
-        paras = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
-        y_step = max(20.0, (ph - 100.0) / max(1, len(paras)))
-        for b_i, para in enumerate(paras, 1):
-            y0 = 50.0 + (b_i - 1) * y_step
-            blocks.append(TextBlock(f"p{idx}_b{b_i:02d}", idx, pid, (50.0, y0, max(60.0, pw - 50.0), min(ph, y0 + y_step - 4.0)), para, extraction_method="pypdf_text", confidence=None))
+        if raw.strip():
+            blocks.append(TextBlock(f"p{idx}_b01", idx, pid, (0., 0., pw, ph), raw.strip(),
+                                    extraction_method="pypdf_text", confidence=None))
         pages.append(PageLayout(idx, pid, pw, ph, blocks=tuple(blocks), raw_text=raw, extraction_method="pypdf_text", pdf_object_id=obj_id, font_risk=font_risks.get(idx, 0.0)))
     return tuple(pages), bookmarks
 
 
-def extract_pdf_pages(
-    path: Path,
-    *,
-    password: str = "",
-    precomputed_font_risks: dict[int, float] | None = None,
-    precomputed_bookmarks: Sequence[tuple[str, int, int]] | None = None,
-) -> tuple[tuple[PageLayout, ...], tuple[tuple[str, int, int], ...]]:
-    """Extract raw PageLayouts using best available backend (`fitz` -> `pdfplumber` -> `pypdf`)."""
-    if importlib.util.find_spec("fitz"):
-        pages, fitz_bm = _extract_pages_with_fitz(path, password=password)
-        return pages, tuple(fitz_bm) or tuple(precomputed_bookmarks or ())
-    if importlib.util.find_spec("pdfplumber"):
-        return _extract_pages_with_pdfplumber(
-            path,
-            password=password,
-            precomputed_font_risks=precomputed_font_risks,
-            precomputed_bookmarks=precomputed_bookmarks,
-        )
-    if importlib.util.find_spec("pypdf"):
-        return _extract_pages_with_pypdf(
-            path,
-            password=password,
-            precomputed_font_risks=precomputed_font_risks,
-            precomputed_bookmarks=precomputed_bookmarks,
-        )
-    raise RuntimeError("No supported PDF backend found (fitz, pdfplumber, or pypdf required).")
+def extract_pdf_pages(path: Path, *, password: str = "", precomputed_font_risks=None,
+                      precomputed_bookmarks=None, backend="auto", failures=None):
+    """Choose a tested layout backend first. Permission is checked before dispatch."""
+    attempts = failures if failures is not None else []
+    for name in (("pdfplumber", "fitz", "pypdf") if backend == "auto" else (backend,)):
+        if not importlib.util.find_spec(name):
+            continue
+        try:
+            if name == "fitz":
+                pages, bm = _extract_pages_with_fitz(path, password=password,
+                    precomputed_font_risks=precomputed_font_risks)
+                return pages, bm or tuple(precomputed_bookmarks or ())
+            extract = _extract_pages_with_pdfplumber if name == "pdfplumber" else _extract_pages_with_pypdf
+            return extract(path, password=password, precomputed_font_risks=precomputed_font_risks,
+                           precomputed_bookmarks=precomputed_bookmarks)
+        except (PermissionError, TimeoutError):
+            raise
+        except Exception as exc:
+            attempts.append(f"{name}:{type(exc).__name__}")
+            if backend != "auto":
+                raise
+    raise RuntimeError("No usable PDF backend: " + ", ".join(attempts))
 
 
 # ---------------------------------------------------------------------------
@@ -5223,6 +5509,11 @@ def _compute_content_sha256(payload: Mapping[str, Any]) -> str:
         "uncertainty": payload.get("uncertainty"),
         "degradations": payload.get("degradations"),
         "markdown": payload.get("markdown"),
+        "sources": payload.get("sources"),
+        "relations": payload.get("relations"),
+        "modifications": payload.get("modifications"),
+        "answers": {m["field"]: payload.get(m["field"]) for m in payload.get("modifications", [])
+                    if m.get("action") == "answer_from_evidence"},
     }
     raw = json.dumps(stable, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -5314,7 +5605,7 @@ def _classify_page_content_axis(pg: PageLayout, ocr_by_page: Mapping[int, Sequen
         tags.append("NATIVE_TABLE")
     for b in emitted:
         if b.role == "display_formula":
-            tags.append("RASTER_FORMULA")
+            tags.append("DISPLAY_FORMULA")
             break
     for b in emitted:
         if b.role == "caption" and _TABLE_LABEL_RE.search(b.text) and not pg.tables and pg.images:
@@ -5361,7 +5652,10 @@ def run_parsing_pipeline_on_layouts(
     modifications: list[dict[str, Any]] = []
 
     # 1. Noise classification, health scoring & table-region tagging
-    classified_pages = _mark_blocks_inside_tables(classify_page_noise_and_roles(pages))
+    localized = [_localize_glyph_faults(pg) for pg in pages]
+    classified_pages = _mark_blocks_inside_tables(tuple(
+        _assign_captions(_recover_borderless(pg)) for pg in classify_page_noise_and_roles(localized)
+    ))
 
     # 2. Reading-order reconstruction per page (XY-Cut + ambiguity diagnostics)
     ordered_list: list[PageLayout] = []
@@ -5395,6 +5689,16 @@ def run_parsing_pipeline_on_layouts(
         })
 
     for pg in ordered_pages:
+        if pg.extraction_method == "pypdf_text":
+            unreliable_regions.append({"code":"page_level_only", "page":pg.page,
+                "physical_page_id":pg.physical_page_id, "block_id":f"p{pg.page}_page",
+                "bbox":[0,0,pg.width,pg.height], "detail":"Only page-level text and location available."})
+        used_caps = {t.caption_id for t in pg.tables}
+        for b in pg.blocks:
+            if b.role == "caption" and _TABLE_CAPTION_RE.match(b.text) and b.block_id not in used_caps:
+                unreliable_regions.append({"code":"table_caption_unmatched", "page":pg.page,
+                    "physical_page_id":pg.physical_page_id, "block_id":b.block_id,
+                    "bbox":list(b.bbox), "detail":"No independent table matched this caption."})
         healthy_chars = sum(
             len(re.sub(r"\s+", "", b.text))
             for b in pg.blocks
@@ -5435,7 +5739,7 @@ def run_parsing_pipeline_on_layouts(
             elif (
                 blk.health_status == "warning"
                 and blk.verification_state == "SUSPECT"
-                and any(k in (blk.health_detail or "") for k in ("cid_tokens:", "pua_chars:", "replacement_chars:", "control_chars:"))
+                and any(k in (blk.health_detail or "") for k in ("cid_tokens:", "pua_chars:", "replacement_fffd:", "control_chars:"))
             ):
                 unreliable_regions.append({
                     "code": "partial_symbol_encoding_suspect",
@@ -5478,11 +5782,21 @@ def run_parsing_pipeline_on_layouts(
                 })
 
         for blk in pg.blocks:
+            if re.match(r"^(?:Eq(?:uation)?\.?|式)\s*\(?\d+", blk.text, re.I):
+                for img in pg.images:
+                    if (0 <= max(blk.bbox[1]-img.bbox[3], img.bbox[1]-blk.bbox[3]) <= 40 and
+                            _interval_overlap(blk.bbox[0],blk.bbox[2],img.bbox[0],img.bbox[2]) > 0):
+                        unreliable_regions.append({"code":"raster_formula_unparsed", "page":pg.page,
+                            "physical_page_id":pg.physical_page_id, "block_id":img.image_id,
+                            "bbox":list(img.bbox), "detail":"Possible image equation. Preserve its region for review."})
             if blk.role == "caption" and _TABLE_LABEL_RE.search(blk.text):
                 for img in pg.images:
+                    if _interval_overlap(blk.bbox[0], blk.bbox[2], img.bbox[0], img.bbox[2]) <= 0:
+                        continue
                     if 0.0 <= (img.bbox[1] - blk.bbox[3]) <= 40.0 or 0.0 <= (blk.bbox[1] - img.bbox[3]) <= 40.0:
                         has_overlapping_table = any(
                             _interval_overlap(t.bbox[1], t.bbox[3], img.bbox[1], img.bbox[3]) > 10.0
+                            and _interval_overlap(t.bbox[0],t.bbox[2],img.bbox[0],img.bbox[2]) > 10
                             for t in pg.tables
                         )
                         if not has_overlapping_table:
@@ -5505,7 +5819,7 @@ def run_parsing_pipeline_on_layouts(
     if ocr_targets and pdf_path is not None and ocr_engine is not None and ocr_engine.is_available():
         ocr_results = run_selective_ocr_shadow(pdf_path, ocr_targets, engine=ocr_engine, budget=active_budget)
         recovered_keys: set[tuple[int, BBox | None]] = set()
-        for ores in ocr_results:
+        for oidx, ores in enumerate(ocr_results):
             if ores.failure_reason == "SKIPPED_BUDGET":
                 degradations.append({
                     "code": "SKIPPED_BUDGET",
@@ -5524,8 +5838,8 @@ def run_parsing_pipeline_on_layouts(
                     "code": "ocr_shadow_unverified",
                     "page": ores.page,
                     "physical_page_id": ores.physical_page_id or f"pdf-page-{ores.page:06d}",
-                    "block_id": f"p{ores.page}_ocr",
-                    "bbox": [round(v, 2) for v in (ores.region_bbox or (0.0, 0.0, 1.0, 1.0))],
+                    "block_id": f"p{ores.page}_ocr{oidx}",
+                    "bbox": [round(v, 2) for v in (ores.region_bbox or next((0.,0.,p.width,p.height) for p in ordered_pages if p.page==ores.page))],
                     "extraction_method": f"ocr_{'region' if ores.region_bbox else 'page'}",
                     "confidence": round(ores.confidence, 4),
                     "attempted_methods": [ores.engine_name],
@@ -5550,7 +5864,23 @@ def run_parsing_pipeline_on_layouts(
     )
 
     # 6. Cross-page & same-page cross-column table stitching
-    raw_page_tables = {pg.page: pg.tables for pg in ordered_pages}
+    raw_page_tables = {}
+    for pg in ordered_pages:
+        safe_tables = []
+        for t in pg.tables:
+            def safe_text(text):
+                return _BAD_CELL_RE.sub("[unreadable]", text or "")
+            bad = [(i,j) for i,row in enumerate(t.cells) for j,value in enumerate(row)
+                   if _BAD_CELL_RE.search(value or "")]
+            if bad or _BAD_CELL_RE.search(t.caption):
+                unreliable_regions.append({"code":"table_encoding_suspect","page":pg.page,
+                    "physical_page_id":pg.physical_page_id,"block_id":f"p{pg.page}_t{t.table_index}",
+                    "bbox":list(t.bbox),"cells":bad, "detail":"Unreadable symbols masked in table."})
+                t = dataclasses.replace(t, cells=tuple(tuple(safe_text(x) for x in row) for row in t.cells),
+                    spans=tuple(dataclasses.replace(sp,text=safe_text(sp.text)) for sp in t.spans),
+                    caption=safe_text(t.caption))
+            safe_tables.append(t)
+        raw_page_tables[pg.page] = tuple(safe_tables)
     stitch_result = ScientificTableStitcher().stitch(raw_page_tables, section_index)
 
     for dec in stitch_result.low_confidence_candidates:
@@ -5593,6 +5923,8 @@ def run_parsing_pipeline_on_layouts(
             "printed_page_label": pg.printed_page_label,
             "page_rect": [0.0, 0.0, round(pg.width, 2), round(pg.height, 2)],
             "rotation": pg.rotation,
+            "extraction_method": pg.extraction_method,
+            "images": [{"image_id": im.image_id, "bbox": list(im.bbox)} for im in pg.images],
             "content_class": content_cls,
             "object_tags": list(obj_tags),
             "coverage_status": cov_status,
@@ -5601,7 +5933,7 @@ def run_parsing_pipeline_on_layouts(
 
         page_alerts = [
             ur for ur in unreliable_regions
-            if ur["page"] == pg.page and ur["code"] in ("unreadable_scanned_no_ocr", "image_table_unparsed")
+            if ur["page"] == pg.page and ur["code"] in ("unreadable_scanned_no_ocr", "image_table_unparsed", "raster_formula_unparsed")
         ]
         page_tbls = stitch_result.page_tables.get(pg.page, ())
         tbl_by_idx = {t.table_index: t for t in page_tbls}
@@ -5618,6 +5950,7 @@ def run_parsing_pipeline_on_layouts(
                     bdict["reading_order"] = page_emit_order
                     page_emit_order += 1
                     all_blocks_out.append(bdict)
+                    sources.append({k: bdict[k] for k in ("page","physical_page_id","block_id","section_path","bbox","extraction_method","confidence")})
                     anchor = _md_anchor_block(blk.block_id, blk.page, blk.physical_page_id, bdict["bbox"], status="font_encoding_corrupted")
                     md_parts.append(
                         f"{anchor}\n> [!WARNING] Unreliable region `{blk.block_id}` on p.{blk.page} "
@@ -5661,7 +5994,7 @@ def run_parsing_pipeline_on_layouts(
                     cap_raw = tbl.caption
                     prov_tag = f"[p.{tbl.page} | t{tbl.table_index}]"
 
-                cap_txt = "" if (md_parts and cap_raw and cap_raw in md_parts[-1]) else cap_raw
+                cap_txt = "" if tbl.caption_id or (md_parts and cap_raw and cap_raw in md_parts[-1]) else cap_raw
                 t_anchor = _md_anchor_table(t_id, src_pgs)
                 is_complex = bool(spans) or len(hdrs) > 1
                 if is_complex:
@@ -5721,7 +6054,7 @@ def run_parsing_pipeline_on_layouts(
             )
         for ores in ocr_by_page.get(pg.page, []):
             clean_ocr = re.sub(r"\s+", " ", ores.text).strip()
-            ob_id = f"p{ores.page}_ocr"
+            ob_id = f"p{ores.page}_ocr{ocr_results.index(ores)}"
             ob_box = ores.region_bbox or (0.0, 0.0, pg.width, pg.height)
             anchor = _md_anchor_block(ob_id, ores.page, ores.physical_page_id or pg.physical_page_id, ob_box, status="ocr_shadow_unverified")
             md_parts.append(
@@ -5780,8 +6113,8 @@ def run_parsing_pipeline_on_layouts(
             "detail": readability_detail or "Owner-restricted PDF authenticated with empty password.",
         })
 
-    if not ordered_pages or all(not pg.blocks and not pg.raw_text.strip() for pg in ordered_pages):
-        doc_status = "no_verified_findings" if not ocr_results else "partial_with_ocr_shadow"
+    if not all_blocks_out and not tables_out:
+        doc_status = "no_verified_findings" if not ocr_by_page else "partial_with_ocr_shadow"
     elif degradations or unreliable_regions:
         doc_status = "partial_with_honest_annotations"
     else:
@@ -5802,7 +6135,9 @@ def run_parsing_pipeline_on_layouts(
         for ur in unreliable_regions
     ]
 
-    relations_out = list(build_document_relations(ordered_pages))
+    table_ids = {(a["page"], a["table_index"]): t["table_id"]
+                 for t in tables_out for a in t["physical_anchors"]}
+    relations_out = list(build_document_relations(ordered_pages, table_ids))
     pages_completed = sum(1 for pm in pages_meta_out if pm["coverage_status"] == "completed")
     pages_partial = sum(1 for pm in pages_meta_out if pm["coverage_status"] == "partial")
     pages_failed = sum(1 for pm in pages_meta_out if pm["coverage_status"] == "failed")
@@ -5837,7 +6172,9 @@ def run_parsing_pipeline_on_layouts(
         "degradations": degradations,
         "modifications": modifications,
         "preflight": preflight.to_dict() if preflight else None,
-        "scan_coverage": dataclasses.asdict(section_index.coverage),
+        "scan_coverage": {**dataclasses.asdict(section_index.coverage),
+                          "failed_pages": [pg["page"] for pg in pages_meta_out if pg["coverage_status"] == "failed"],
+                          "ocr_pages_attempted": len({o.page for o in ocr_results if o.adapter_invoked})},
         "pages": pages_meta_out,
         "sections": [e.to_dict() for e in section_index.entries],
         "blocks": all_blocks_out,
@@ -5853,11 +6190,6 @@ def run_parsing_pipeline_on_layouts(
         "markdown": markdown_text,
     }
     result = apply_output_contract(result, output_contract)
-    contract_errs = _validate_contract_projection(result, output_contract)
-    result["contract_validation"] = {
-        "required_fields_present": len(contract_errs) == 0,
-        "errors": contract_errs,
-    }
     result["execution"] = {
         "model_requests": 0,
         "elapsed_seconds": round(active_budget.elapsed(), 4),
@@ -5885,80 +6217,8 @@ def build_structure_payload(result: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _extract_contract_fields(output_contract: Any) -> dict[str, Any]:
-    """Extract required field names and type hints from diverse Harbor `output_contract` shapes."""
-    if not output_contract:
-        return {}
-    if isinstance(output_contract, Sequence) and not isinstance(output_contract, (str, bytes)):
-        return {str(k): "any" for k in output_contract}
-    if isinstance(output_contract, Mapping):
-        if "properties" in output_contract and isinstance(output_contract["properties"], Mapping):
-            fields = dict(output_contract["properties"])
-            for req in output_contract.get("required", ()):
-                fields.setdefault(str(req), "any")
-            return fields
-        fields = {str(k): v for k, v in output_contract.items() if k not in ("required_fields", "required")}
-        for req in output_contract.get("required_fields", ()) or output_contract.get("required", ()):
-            if isinstance(req, str):
-                fields.setdefault(req, "any")
-        return fields
-    return {}
-
-
-def _validate_contract_projection(result: Mapping[str, Any], output_contract: Any) -> list[str]:
-    errs: list[str] = []
-    for k in sorted(_extract_contract_fields(output_contract)):
-        if k not in result:
-            errs.append(f"missing_contract_field:{k}")
-    return errs
-
-
 def apply_output_contract(result: dict[str, Any], output_contract: Any) -> dict[str, Any]:
-    """Dynamically ensure every field requested by `output_contract` exists in `result`."""
-    contract_fields = _extract_contract_fields(output_contract)
-    if not contract_fields:
-        return result
-
-    title_cand = next((s["title"] for s in result.get("sections", []) if s.get("kind") == "document_title"), "")
-    if not title_cand and result.get("sections"):
-        title_cand = result["sections"][0].get("title", "")
-
-    alias_map: dict[str, Any] = {
-        "title": title_cand,
-        "content": result.get("markdown", ""),
-        "parsed_markdown": result.get("markdown", ""),
-        "full_text": result.get("markdown", ""),
-        "text": result.get("markdown", ""),
-        "outline": result.get("sections", []),
-        "headings": result.get("sections", []),
-        "references": [b for b in result.get("blocks", []) if "references" in [s.lower() for s in b.get("section_path", [])]],
-        "summary": (
-            f"Parsed {result.get('scan_coverage', {}).get('total_pages', 0)} pages, "
-            f"{len(result.get('sections', []))} sections, {len(result.get('tables', []))} tables, "
-            f"{len(result.get('unreliable_regions', []))} flagged regions."
-        ),
-    }
-
-    for key, spec in contract_fields.items():
-        if key in result:
-            continue
-        if key in alias_map:
-            result[key] = alias_map[key]
-            continue
-        spec_type = spec.get("type") if isinstance(spec, Mapping) else (spec if isinstance(spec, str) else None)
-        if spec_type in ("array", "list"):
-            result[key] = []
-        elif spec_type in ("object", "dict"):
-            result[key] = {}
-        elif spec_type in ("integer", "int"):
-            result[key] = 0
-        elif spec_type in ("number", "float"):
-            result[key] = 0.0
-        elif spec_type in ("boolean", "bool"):
-            result[key] = False
-        else:
-            result[key] = ""
-    return result
+    return contract.apply(result, output_contract)
 
 
 def parse_pdf_file(
@@ -5967,6 +6227,7 @@ def parse_pdf_file(
     case_id: str = "",
     output_contract: Any = None,
     enable_ocr: bool = True,
+    backend: str = "auto",
     password: str = "",
     soft_timeout: float = DEFAULT_SOFT_DEADLINE_SECONDS,
     hard_timeout: float = DEFAULT_HARD_DEADLINE_SECONDS,
@@ -6033,8 +6294,6 @@ def parse_pdf_file(
             "markdown": f"{anchor}\n> [!CAUTION] Document cannot be parsed (`{fail_code}`): {pf.detail or fail_code}.",
         }
         result = apply_output_contract(result, output_contract)
-        c_errs = _validate_contract_projection(result, output_contract)
-        result["contract_validation"] = {"required_fields_present": len(c_errs) == 0, "errors": c_errs}
         result["execution"] = {
             "model_requests": 0,
             "elapsed_seconds": round(budget.elapsed(), 4),
@@ -6045,17 +6304,22 @@ def parse_pdf_file(
         }
         return result
 
+    failures = []
+    if budget.remaining_hard() <= 0:
+        raise TimeoutError("hard_timeout")
     pages, bookmarks = extract_pdf_pages(
         pdf_path,
         password=password,
         precomputed_font_risks=font_risks,
-        precomputed_bookmarks=pre_bookmarks,
+        precomputed_bookmarks=pre_bookmarks, backend=backend, failures=failures,
     )
     ocr_engine: OcrEngine | None = None
-    if enable_ocr:
+    if enable_ocr and pf.extract_permission == "ALLOWED" and pf.render_permission != "DENIED":
         ocr_engine, _ = detect_offline_ocr_engine()
+        if isinstance(ocr_engine, (TesseractOcrEngine, RapidOcrEngine)):
+            ocr_engine._password = password
 
-    return run_parsing_pipeline_on_layouts(
+    result = run_parsing_pipeline_on_layouts(
         pages,
         bookmarks=bookmarks,
         pdf_path=pdf_path,
@@ -6071,6 +6335,9 @@ def parse_pdf_file(
         case_id=case_id,
         output_contract=output_contract,
     )
+    result["execution"].update(backend_requested=backend, backend_failures=failures,
+        backend=pages[0].extraction_method if pages else "none")
+    return result
 
 
 def _resolve_pdf_from_case(case_data: Mapping[str, Any], case_path: Path) -> Path:
@@ -6079,15 +6346,22 @@ def _resolve_pdf_from_case(case_data: Mapping[str, Any], case_path: Path) -> Pat
         if isinstance(val, str) and val.strip():
             p = Path(val)
             return p if p.is_absolute() else (case_path.parent / p)
+    candidates = set()
     for list_key in ("files", "attachments", "inputs"):
         items = case_data.get(list_key)
-        if isinstance(items, Sequence):
+        if isinstance(items, Mapping):
+            items = list(items.values())
+        if isinstance(items, list):
             for item in items:
                 cand = item.get("path") if isinstance(item, Mapping) else (item if isinstance(item, str) else None)
                 if isinstance(cand, str) and cand.lower().endswith(".pdf"):
                     p = Path(cand)
-                    return p if p.is_absolute() else (case_path.parent / p)
-    raise ValueError(f"Could not locate PDF path inside case file: {case_path}")
+                    candidates.add(p if p.is_absolute() else (case_path.parent / p))
+    if not candidates:
+        candidates.update(p for p in case_path.parent.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
+    if len(candidates) == 1:
+        return next(iter(candidates))
+    raise ValueError("ambiguous_pdf_input" if candidates else "missing_pdf_input")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -6102,6 +6376,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--soft-timeout", type=float, default=DEFAULT_SOFT_DEADLINE_SECONDS, help="Soft budget in seconds")
     parser.add_argument("--hard-timeout", type=float, default=DEFAULT_HARD_DEADLINE_SECONDS, help="Hard budget in seconds")
     parser.add_argument("--no-ocr", action="store_true", help="Disable selective offline OCR")
+    parser.add_argument("--backend", choices=("auto", "pdfplumber", "fitz", "pypdf"), default="auto")
+    parser.add_argument("--verify", action="store_true", help="Read back and validate the delivered files")
+    parser.add_argument("--brief", action="store_true", help="Verify and emit a bounded action receipt")
+    parser.add_argument("--answers", type=Path, help="JSON mapping from requested fields to {value,evidence,reason}")
     parser.add_argument("--probe", action="store_true", help="Print environment capability probe JSON and exit")
     args = parser.parse_args(argv)
 
@@ -6111,39 +6389,118 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.out is None:
         parser.error("--out is required unless --probe is set.")
 
-    case_id = ""
-    output_contract: Any = None
-    pdf_path = args.pdf
+    if args.work_dir:
+        args.structure_out = args.structure_out or args.work_dir / "structure.json"
+        args.md_out = args.md_out or args.work_dir / "parsed.md"
+    case = {}
+    try:
+        if args.case:
+            case = json.loads(args.case.read_text(encoding="utf-8-sig"))
+        path = args.pdf or (_resolve_pdf_from_case(case, args.case) if args.case else None)
+        outputs = [p.resolve() for p in (args.out, args.md_out, args.structure_out) if p]
+        if (len(outputs) != len(set(outputs)) or
+                any(p and p.resolve() in outputs for p in (path, args.case, args.answers))):
+            parser.error("Input and output files must be distinct")
+        if not path or not path.is_file():
+            raise ValueError("missing_pdf_input")
+        # CLI isolation also limits native extraction and OCR, not just Python loops.
+        if argv is None and os.environ.get("SCI_PDF_WORKER") != "1":
+            if args.hard_timeout <= 0:
+                raise TimeoutError("deadline")
+            proc = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]],
+                                  env={**os.environ, "SCI_PDF_WORKER":"1"}, timeout=args.hard_timeout)
+            if proc.returncode not in (0, 1, 2):
+                raise RuntimeError("worker_exit")
+            return proc.returncode
+        if args.work_dir:
+            _atomic_write_text(args.work_dir / "checkpoint.jsonl", "")
+        requested = case.get("output_contract")
+        result = parse_pdf_file(path, case_id=case.get("case_id", ""), backend=args.backend,
+            enable_ocr=not args.no_ocr, password=args.password,
+            soft_timeout=args.soft_timeout, hard_timeout=args.hard_timeout,
+            work_dir=args.work_dir, out_path=args.out, md_out=args.md_out, structure_out=args.structure_out)
+        answers = json.loads(args.answers.read_text(encoding="utf-8-sig")) if args.answers else {}
+        if not isinstance(answers, dict):
+            raise ValueError("invalid_answer_mapping")
+        unknown = set(answers) - set(contract.fields(requested))
+        reserved = set(answers) & set(result)
+        if unknown or reserved:
+            raise ValueError("invalid_answer_fields:" + ",".join(sorted(unknown | reserved))[:120])
+        contract.apply(result, requested, answers)
+        result["execution"]["content_sha256"] = _compute_content_sha256(result)
+        return _deliver(args, case, result)
+    except Exception as exc:
+        timed_out = isinstance(exc, (subprocess.TimeoutExpired, TimeoutError))
+        issue = "SKIPPED_BUDGET" if timed_out else type(exc).__name__
+        if isinstance(exc, ValueError) and str(exc).startswith(("missing_pdf", "ambiguous_pdf", "invalid_answer")):
+            issue = str(exc)
+        # Never leave a stale successful result from an earlier attempt.
+        case = case if isinstance(case, dict) else {}
+        result = run_parsing_pipeline_on_layouts([], case_id=case.get("case_id",""))
+        result["status"] = "skipped_budget" if timed_out else "input_or_backend_error"
+        result["uncertainty"].append({"code":issue,"block_id":"document","resolved":False,
+                                      "reason":"No reliable extraction completed"})
+        result["degradations"].append({"scope":"document","code":issue})
+        try:
+            contract.apply(result, case.get("output_contract"))
+        except (TypeError, ValueError, AttributeError):
+            pass
+        result["execution"]["content_sha256"] = _compute_content_sha256(result)
+        try:
+            delivered = contract.project(result, case.get("output_contract"))
+        except (TypeError, ValueError, AttributeError):
+            delivered = result
+        _atomic_write_text(args.out, json.dumps(delivered, ensure_ascii=False, indent=2))
+        print(json.dumps({"written":True, "verified":False, "status":result["status"],
+                          "blocking":[issue], "next_action":"FINAL_LIMITED" if timed_out else "REPAIR"}))
+        return 2
 
-    if args.case is not None:
-        case_data = json.loads(args.case.read_text(encoding="utf-8"))
-        case_id = str(case_data.get("case_id", ""))
-        output_contract = case_data.get("output_contract")
-        if pdf_path is None:
-            pdf_path = _resolve_pdf_from_case(case_data, args.case)
 
-    if pdf_path is None:
-        parser.error("Provide --pdf or --case containing a PDF path.")
 
-    result = parse_pdf_file(
-        pdf_path,
-        case_id=case_id,
-        output_contract=output_contract,
-        enable_ocr=not args.no_ocr,
-        password=args.password,
-        soft_timeout=args.soft_timeout,
-        hard_timeout=args.hard_timeout,
-        work_dir=args.work_dir,
-        out_path=args.out,
-        md_out=args.md_out,
-        structure_out=args.structure_out,
-    )
-    _atomic_write_text(args.out, json.dumps(result, ensure_ascii=False, indent=2))
-    if args.md_out is not None:
-        _atomic_write_text(args.md_out, str(result.get("markdown", "")))
-    if args.structure_out is not None:
-        _atomic_write_text(args.structure_out, json.dumps(build_structure_payload(result), ensure_ascii=False, indent=2))
-    return 0
+def _deliver(args, case, result):
+    if __package__:
+        from .verify_parse import verify_result_payload
+    else:
+        from verify_parse import verify_result_payload
+    spec = case.get("output_contract")
+    closed = contract.schema(spec).get("additionalProperties") is False
+    if closed and not args.structure_out:
+        args.structure_out = args.out.with_suffix(".structure.json")
+    if args.md_out:
+        _atomic_write_text(args.md_out, result["markdown"])
+    if args.structure_out:
+        struct = build_structure_payload(result)
+        if closed:
+            struct["canonical"] = result
+        _atomic_write_text(args.structure_out, json.dumps(struct, ensure_ascii=False, indent=2))
+    _atomic_write_text(args.out, json.dumps(contract.project(result, spec), ensure_ascii=False, indent=2))
+    if not (args.verify or args.brief):
+        return 0
+    saved = json.loads(args.out.read_text(encoding="utf8"))
+    ok, errors, warnings = verify_result_payload(saved, case_data=case,
+        markdown=args.md_out.read_text(encoding="utf8") if args.md_out else None,
+        structure=json.loads(args.structure_out.read_text(encoding="utf8")) if args.structure_out else None)
+    pending = result["contract_validation"]["pending_fields"]
+    limited = result["status"] not in ("ok", "partial_with_honest_annotations", "partial_with_ocr_shadow")
+    if limited:
+        action = "FINAL_LIMITED"
+    elif pending and all(e.startswith(("pending_answer:", "wrong_type:", "missing_field:", "invalid_length:",
+                                      "invalid_choice:", "out_of_range:")) for e in errors):
+        action = "PATCH"
+    else:
+        action = "FINAL" if ok else "REPAIR"
+    receipt = {"written":True, "verified":ok, "status":result["status"], "next_action":action,
+               "backend":result["execution"].get("backend"), "pages":len(result["pages"]),
+               "tables":len(result["tables"]), "sections":len(result["sections"]),
+               "pending_fields":pending[:10], "blocking":[e[:140] for e in errors[:3]],
+               "warning_counts":dict(Counter(u["code"] for u in result["uncertainty"]))}
+    if action == "PATCH":
+        receipt["table_index"] = [[t["table_id"], t["caption"][:64]] for t in result["tables"][:8]]
+        receipt["evidence_file"] = str(args.structure_out or args.out)
+    if not args.brief:
+        receipt.update(errors=errors, warnings=warnings)
+    print(json.dumps(receipt, ensure_ascii=False))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

@@ -254,7 +254,9 @@ def generate_fault_suite(tmp_dir: Path) -> dict[str, dict[str, Any]]:
     r_a03 = psp.parse_pdf_file(a03_pdf, case_id="A03", enable_ocr=False)
     ok_a03, e_a03, _ = vp.verify_result_payload(r_a03)
     reports["A03_raster_formula"] = {
-        "passed": ok_a03 and "Normal prose before" in r_a03["markdown"],
+        "passed": ok_a03 and "Normal prose before" in r_a03["markdown"]
+                  and r_a03["status"] != "ok"
+                  and any(u["code"] == "raster_formula_unparsed" and u.get("bbox") for u in r_a03["uncertainty"]),
         "status": r_a03["status"],
         "errors": e_a03,
     }
@@ -477,18 +479,40 @@ def run_offline_benchmark(tmp_dir: Path) -> dict[str, Any]:
     }
 
 
-def evaluate_pdf_directory(pdf_dir: Path, *, max_pages_note: int = 0) -> dict[str, Any]:
+def check_table_fact(result, fact):
+    """Find exactly one cell with the claimed page, caption, key and column."""
+    matches = []
+    for table in result["tables"]:
+        if not table["caption"].startswith(fact["caption_prefix"]):
+            continue
+        cells = table["cells"]
+        row_ids = {c["row"] for c in cells if c["column"] == 0 and c["raw_text"] == fact["row_key"]}
+        for cell in cells:
+            if cell["row"] not in row_ids or not any(s["page"] == fact["page"] for s in cell["sources"]):
+                continue
+            if "column" in fact and cell["column"] != fact["column"]:
+                continue
+            if "header" in fact and cell["header_path"] != fact["header"]:
+                continue
+            if "column" not in fact and "header" not in fact:
+                raise ValueError("Each cell check requires column or header")
+            matches.append(cell["raw_text"])
+    return matches == [fact["value"]]
+
+
+def evaluate_pdf_directory(pdf_dir: Path, *, backend="auto", checks=None) -> dict[str, Any]:
     """Run Skill v2 vs baseline raw pypdf text extraction over real PDFs in `pdf_dir`."""
     results: list[dict[str, Any]] = []
     for pdf_path in sorted(pdf_dir.glob("*.pdf")):
         sha = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
         t0 = time.perf_counter()
-        res1 = psp.parse_pdf_file(pdf_path, case_id=pdf_path.stem, enable_ocr=False)
+        res1 = psp.parse_pdf_file(pdf_path, case_id=pdf_path.stem, enable_ocr=False, backend=backend)
         elapsed_s = round(time.perf_counter() - t0, 3)
 
         # Deterministic repeatability check (second run must yield identical content_sha256)
-        res2 = psp.parse_pdf_file(pdf_path, case_id=pdf_path.stem, enable_ocr=False)
-        ok_ver, errs, warns = vp.verify_result_payload(res1)
+        res2 = psp.parse_pdf_file(pdf_path, case_id=pdf_path.stem, enable_ocr=False, backend=backend)
+        ok_ver, errs, warns = vp.verify_result_payload(res1,
+            structure=psp.build_structure_payload(res1), markdown=res1["markdown"])
 
         # Baseline raw pypdf comparison
         base_chars = 0
@@ -499,7 +523,12 @@ def evaluate_pdf_directory(pdf_dir: Path, *, max_pages_note: int = 0) -> dict[st
         except Exception:
             base_chars = 0
 
+        facts = (checks or {}).get(sha, [])
+        failed = [i for i, fact in enumerate(facts) if not check_table_fact(res1, fact)]
         results.append({
+            "cell_checks": len(facts),
+            "failed_checks": failed,
+            "backend": res1["execution"].get("backend"),
             "file": pdf_path.name,
             "sha256": sha,
             "pages_total": res1["coverage"]["pages_total"],
@@ -518,7 +547,8 @@ def evaluate_pdf_directory(pdf_dir: Path, *, max_pages_note: int = 0) -> dict[st
             "baseline_raw_pypdf_chars": base_chars,
             "skill_markdown_chars": len(res1["markdown"]),
         })
-    return {"pdf_count": len(results), "files": results}
+    return {"pdf_count": len(results), "files": results,
+            "unmatched_check_sources": sorted(set(checks or {}) - {f["sha256"] for f in results})}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -526,6 +556,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-offline-bench", action="store_true", help="Run A01-A11 and reading-order ablation")
     parser.add_argument("--tmp-dir", type=Path, help="External temporary directory for generated test PDFs")
     parser.add_argument("--pdf-dir", type=Path, help="Optional directory containing open-access PDFs to evaluate")
+    parser.add_argument("--backend", choices=("auto", "fitz", "pdfplumber", "pypdf"), default="auto")
+    parser.add_argument("--checks", type=Path, help="External page/row/column annotations keyed by PDF SHA-256")
     args = parser.parse_args(argv)
 
     if not args.run_offline_bench and args.pdf_dir is None:
@@ -536,14 +568,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.run_offline_bench:
         if args.tmp_dir is None:
             parser.error("--tmp-dir is required with --run-offline-bench (must be outside repo).")
+        if args.tmp_dir.resolve().is_relative_to(SCRIPT_DIR.parent):
+            parser.error("Use a scratch directory outside the repository")
         bench = run_offline_benchmark(args.tmp_dir)
         out["offline_benchmark"] = bench
         ok = ok and bench["ok"]
 
     if args.pdf_dir is not None:
-        pdf_eval = evaluate_pdf_directory(args.pdf_dir)
+        checks = json.loads(args.checks.read_text(encoding="utf-8-sig")) if args.checks else None
+        pdf_eval = evaluate_pdf_directory(args.pdf_dir, backend=args.backend, checks=checks)
+        if args.checks:
+            ok = ok and bool(checks) and not pdf_eval["unmatched_check_sources"] and all(checks.values())
         out["real_pdf_evaluation"] = pdf_eval
-        ok = ok and all(f["verify_passed"] and f["repeat_content_sha256_match"] for f in pdf_eval["files"])
+        ok = ok and bool(pdf_eval["files"]) and all(
+            f["verify_passed"] and f["repeat_content_sha256_match"] and not f["failed_checks"]
+            and f["status"] in ("ok", "partial_with_honest_annotations") for f in pdf_eval["files"])
 
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0 if ok else 1

@@ -1,191 +1,1291 @@
 {
-  "_comment": "ILLUSTRATIVE SCHEMA EXAMPLE ONLY — NOT an official benchmark case or fabricated test result.",
-  "case_id": "illustrative-example-000",
-  "status": "partial_with_honest_annotations",
-  "preflight": {
-    "auth_status": "OPEN",
-    "extract_permission": "ALLOWED",
-    "content_axis": "MIXED_TEXT_AND_IMAGE",
-    "is_encrypted": false,
-    "page_count": 2
-  },
+  "case_id": "illustrative-synthetic",
+  "status": "ok",
+  "document_sources": [],
   "sources": [
     {
       "page": 1,
-      "physical_page_id": "pdfobj:12",
-      "block_id": "p1_b01",
-      "section_path": ["1. Introduction"],
-      "bbox": [72.0, 96.0, 290.0, 184.0],
-      "extraction_method": "pdfplumber_layout",
-      "verification_state": "NATIVE_UNVERIFIED",
+      "physical_page_id": "pdfobj:101",
+      "block_id": "p1_cap",
+      "section_path": [],
+      "bbox": [
+        60,
+        545,
+        400,
+        562
+      ],
+      "extraction_method": "synthetic",
       "confidence": null
     },
     {
       "page": 2,
-      "physical_page_id": "pdfobj:18",
-      "block_id": "p2_t01",
-      "section_path": ["2. Results"],
-      "bbox": [68.0, 82.0, 524.0, 310.0],
-      "extraction_method": "booktabs_vector",
-      "verification_state": "NATIVE_UNVERIFIED",
+      "physical_page_id": "pdfobj:102",
+      "block_id": "p2_cap",
+      "section_path": [],
+      "bbox": [
+        60,
+        45,
+        400,
+        62
+      ],
+      "extraction_method": "synthetic",
       "confidence": null
     }
   ],
-  "blocks": [
-    {
-      "block_id": "p1_b01",
-      "page": 1,
-      "physical_page_id": "pdfobj:12",
-      "bbox": [72.0, 96.0, 290.0, 184.0],
-      "reading_order": 0,
-      "section_path": ["1. Introduction"],
-      "role": "body",
-      "extraction_method": "pdfplumber_layout",
-      "confidence": null,
-      "verification_state": "NATIVE_UNVERIFIED",
-      "health_status": "healthy",
-      "health_detail": "",
-      "raw_text": "Illustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.",
-      "normalized_text": "Illustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.",
-      "text": "Illustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.",
-      "quarantine": null
-    },
-    {
-      "block_id": "p2_b07",
-      "page": 2,
-      "physical_page_id": "pdfobj:18",
-      "bbox": [310.0, 520.0, 524.0, 562.0],
-      "reading_order": 0,
-      "section_path": ["2. Results"],
-      "role": "body",
-      "extraction_method": "pdfplumber_layout",
-      "confidence": null,
-      "verification_state": "QUARANTINED",
-      "health_status": "corrupted",
-      "health_detail": "pua_ratio=0.380",
-      "raw_text": null,
-      "normalized_text": null,
-      "text": "[QUARANTINED:p2_b07 pua_ratio=0.380]",
-      "quarantine": {
-        "raw_text_escaped": "Sample \\ue001\\ue002 value",
-        "health_score": 43.0,
-        "score_kind": "ROUTING_HEURISTIC_NOT_PROBABILITY",
-        "reasons": ["pua_ratio=0.380"]
-      }
-    }
-  ],
-  "noise_blocks": [
-    {
-      "block_id": "p2_h01",
-      "page": 2,
-      "physical_page_id": "pdfobj:18",
-      "bbox": [72.0, 28.0, 520.0, 44.0],
-      "role": "running_header",
-      "text": "Journal Example Series"
-    }
-  ],
-  "relations": [
-    {
-      "type": "caption_target",
-      "source_block_id": "p2_c01",
-      "target_id": "stitch_p1_to_p2_t0",
-      "page": 1
-    }
-  ],
-  "uncertainty": [
-    {
-      "code": "font_encoding_corrupted",
-      "page": 2,
-      "physical_page_id": "pdfobj:18",
-      "block_id": "p2_b07",
-      "bbox": [310.0, 520.0, 524.0, 562.0],
-      "reason": "Detected PUA/CID glyphs (pua_ratio=0.380); quarantined with raw_text=null while preserving healthy neighbor blocks."
-    }
-  ],
-  "unreliable_regions": [
-    {
-      "code": "font_encoding_corrupted",
-      "page": 2,
-      "physical_page_id": "pdfobj:18",
-      "block_id": "p2_b07",
-      "bbox": [310.0, 520.0, 524.0, 562.0],
-      "extraction_method": "pdfplumber_layout",
-      "confidence": null,
-      "detail": "ToUnicode/CID mapping incomplete on local span; quarantined."
-    }
-  ],
+  "artifacts": {
+    "result": null,
+    "markdown": null,
+    "structure": null
+  },
   "coverage": {
     "pages_total": 2,
-    "pages_parsed": 2,
-    "failed_pages": [],
-    "corrupted_blocks": 1,
-    "ocr_pages_attempted": 0
+    "pages_completed": 0,
+    "pages_partial": 0,
+    "pages_failed": 2
   },
+  "uncertainty": [],
+  "unreliable_regions": [],
+  "degradations": [],
+  "modifications": [],
+  "preflight": null,
   "scan_coverage": {
     "total_pages": 2,
     "scanned_pages": 2,
-    "failed_pages": [],
-    "corrupted_blocks": 1,
+    "failed_pages": [
+      1,
+      2
+    ],
+    "corrupted_blocks": 0,
     "ocr_pages_attempted": 0
   },
-  "sections": [
+  "pages": [
     {
-      "title": "1. Introduction",
-      "level": 1,
-      "start_page": 1,
-      "end_page": 1,
-      "source": "heading_font_cluster"
+      "page": 1,
+      "page_index": 0,
+      "physical_page_id": "pdfobj:101",
+      "pdf_object_id": "pdfobj:101",
+      "printed_page_label": null,
+      "page_rect": [
+        0.0,
+        0.0,
+        600,
+        800
+      ],
+      "rotation": 0,
+      "extraction_method": "synthetic",
+      "images": [],
+      "content_class": "EMPTY_OR_NONTEXT",
+      "object_tags": [
+        "NATIVE_TABLE"
+      ],
+      "coverage_status": "failed"
     },
     {
-      "title": "2. Results",
-      "level": 1,
-      "start_page": 2,
-      "end_page": 2,
-      "source": "heading_font_cluster"
+      "page": 2,
+      "page_index": 1,
+      "physical_page_id": "pdfobj:102",
+      "pdf_object_id": "pdfobj:102",
+      "printed_page_label": null,
+      "page_rect": [
+        0.0,
+        0.0,
+        600,
+        800
+      ],
+      "rotation": 0,
+      "extraction_method": "synthetic",
+      "images": [],
+      "content_class": "EMPTY_OR_NONTEXT",
+      "object_tags": [
+        "NATIVE_TABLE"
+      ],
+      "coverage_status": "failed"
     }
   ],
-  "tables": [],
+  "sections": [],
+  "blocks": [
+    {
+      "block_id": "p1_cap",
+      "page": 1,
+      "physical_page_id": "pdfobj:101",
+      "bbox": [
+        60,
+        545,
+        400,
+        562
+      ],
+      "reading_order": 0,
+      "text": "Table 1. Sample data",
+      "raw_text": "Table 1. Sample data",
+      "normalized_text": null,
+      "avg_font_size": 10.0,
+      "is_bold": false,
+      "role": "caption",
+      "extraction_method": "synthetic",
+      "confidence": null,
+      "verification_state": "INCONCLUSIVE_SHORT_BLOCK",
+      "health_status": "healthy",
+      "health_detail": "",
+      "section_path": []
+    },
+    {
+      "block_id": "p2_cap",
+      "page": 2,
+      "physical_page_id": "pdfobj:102",
+      "bbox": [
+        60,
+        45,
+        400,
+        62
+      ],
+      "reading_order": 0,
+      "text": "Table 1 (continued)",
+      "raw_text": "Table 1 (continued)",
+      "normalized_text": null,
+      "avg_font_size": 10.0,
+      "is_bold": false,
+      "role": "caption",
+      "extraction_method": "synthetic",
+      "confidence": null,
+      "verification_state": "INCONCLUSIVE_SHORT_BLOCK",
+      "health_status": "healthy",
+      "health_detail": "",
+      "section_path": []
+    }
+  ],
+  "noise_blocks": [],
+  "tables": [
+    {
+      "table_id": "stitch_p1_to_p2_t0",
+      "source_pages": [
+        1,
+        2
+      ],
+      "physical_anchors": [
+        {
+          "page": 1,
+          "physical_page_id": "pdfobj:101",
+          "table_index": 0,
+          "bbox": [
+            60.0,
+            570,
+            520.0,
+            730
+          ]
+        },
+        {
+          "page": 2,
+          "physical_page_id": "pdfobj:102",
+          "table_index": 0,
+          "bbox": [
+            60.0,
+            70,
+            520.0,
+            230
+          ]
+        }
+      ],
+      "caption": "Table 1. Sample data",
+      "header_rows": [
+        [
+          "Model",
+          "Score",
+          "Time"
+        ]
+      ],
+      "rows": [
+        [
+          "Alpha",
+          "81.2",
+          "11.2"
+        ],
+        [
+          "Beta",
+          "88.5",
+          "9.4"
+        ]
+      ],
+      "cells": [
+        {
+          "row": 0,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Model"
+          ],
+          "raw_text": "Model",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                62.0,
+                571.0,
+                198.0,
+                649.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 0,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Score"
+          ],
+          "raw_text": "Score",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                222.0,
+                571.0,
+                358.0,
+                649.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 0,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Time"
+          ],
+          "raw_text": "Time",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                382.0,
+                571.0,
+                518.0,
+                649.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 1,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Model"
+          ],
+          "raw_text": "Alpha",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                62.0,
+                651.0,
+                198.0,
+                729.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 1,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Score"
+          ],
+          "raw_text": "81.2",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                222.0,
+                651.0,
+                358.0,
+                729.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Time"
+          ],
+          "raw_text": "11.2",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                382.0,
+                651.0,
+                518.0,
+                729.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 2,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Model"
+          ],
+          "raw_text": "Beta",
+          "sources": [
+            {
+              "page": 2,
+              "physical_page_id": "pdfobj:102",
+              "bbox": [
+                62.0,
+                151.0,
+                198.0,
+                229.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Score"
+          ],
+          "raw_text": "88.5",
+          "sources": [
+            {
+              "page": 2,
+              "physical_page_id": "pdfobj:102",
+              "bbox": [
+                222.0,
+                151.0,
+                358.0,
+                229.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Time"
+          ],
+          "raw_text": "9.4",
+          "sources": [
+            {
+              "page": 2,
+              "physical_page_id": "pdfobj:102",
+              "bbox": [
+                382.0,
+                151.0,
+                518.0,
+                229.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        }
+      ],
+      "spans": [],
+      "span_unresolved": false,
+      "html": "<table><thead><tr><th>Model</th><th>Score</th><th>Time</th></tr></thead><tbody><tr><td>Alpha</td><td>81.2</td><td>11.2</td></tr><tr><td>Beta</td><td>88.5</td><td>9.4</td></tr></tbody></table>",
+      "merged_row_count": 3,
+      "header_row_count": 1,
+      "column_count": 3,
+      "duplicate_header_rows_removed": 1,
+      "post_checks_passed": true,
+      "column_map": [
+        {
+          "prev_col_index": 0,
+          "next_col_index": 0,
+          "prev_header": "Model",
+          "next_header": "Model",
+          "data_type": "text",
+          "unit": null,
+          "x_iou": 1.0
+        },
+        {
+          "prev_col_index": 1,
+          "next_col_index": 1,
+          "prev_header": "Score",
+          "next_header": "Score",
+          "data_type": "numeric",
+          "unit": null,
+          "x_iou": 1.0
+        },
+        {
+          "prev_col_index": 2,
+          "next_col_index": 2,
+          "prev_header": "Time",
+          "next_header": "Time",
+          "data_type": "numeric",
+          "unit": null,
+          "x_iou": 1.0
+        }
+      ],
+      "inherited_basis": {
+        "caption": "Table 1. Sample data",
+        "caption_source_page": 1,
+        "table_label": "table 1",
+        "table_label_source_page": 1,
+        "section_title": null,
+        "section_source_page": null,
+        "unit": null,
+        "unit_source_page": null,
+        "header_source_page": 1,
+        "evidence_snippets": {
+          "caption": "Table 1. Sample data",
+          "table_label": "table 1"
+        }
+      },
+      "grits": {
+        "grits_top": 0.8,
+        "grits_con": 0.8,
+        "rows_a": 3,
+        "cols_a": 3,
+        "rows_b": 2,
+        "cols_b": 3
+      },
+      "row_provenance": [
+        {
+          "merged_row_index": 0,
+          "source_page": 1,
+          "physical_page_id": "pdfobj:101",
+          "source_table_index": 0,
+          "source_row_index": 0,
+          "row_bbox": [
+            62.0,
+            571.0,
+            518.0,
+            649.0
+          ]
+        },
+        {
+          "merged_row_index": 1,
+          "source_page": 1,
+          "physical_page_id": "pdfobj:101",
+          "source_table_index": 0,
+          "source_row_index": 1,
+          "row_bbox": [
+            62.0,
+            651.0,
+            518.0,
+            729.0
+          ]
+        },
+        {
+          "merged_row_index": 2,
+          "source_page": 2,
+          "physical_page_id": "pdfobj:102",
+          "source_table_index": 0,
+          "source_row_index": 1,
+          "row_bbox": [
+            62.0,
+            151.0,
+            518.0,
+            229.0
+          ]
+        }
+      ],
+      "stitch_audit": {
+        "column_mapping": [
+          0,
+          1,
+          2
+        ],
+        "removed_duplicate_rows": [
+          {
+            "source_page": 2,
+            "physical_page_id": "pdfobj:102",
+            "source_row_index": 0,
+            "matched_header_row_index": 0,
+            "cells": [
+              "Model",
+              "Score",
+              "Time"
+            ],
+            "source_bbox": [
+              62.0,
+              71.0,
+              518.0,
+              149.0
+            ]
+          }
+        ],
+        "conservation_passed": true,
+        "post_checks": [
+          {
+            "name": "row_and_value_conservation",
+            "passed": true,
+            "detail": "rows=3/3, numeric_tokens=4/4"
+          },
+          {
+            "name": "provable_duplicate_header_removal_only",
+            "passed": true,
+            "detail": "removed 1 duplicate header row(s)"
+          },
+          {
+            "name": "ordered_semantic_key_col_map",
+            "passed": true,
+            "detail": "cols=3, bijective=True"
+          },
+          {
+            "name": "physical_page_and_bbox_provenance",
+            "passed": true,
+            "detail": "traced_rows=3/3, missing_bbox=False"
+          },
+          {
+            "name": "evidenced_caption_and_unit_inheritance",
+            "passed": true,
+            "detail": "caption@1, section@None, unit@None, html_rt=True"
+          }
+        ]
+      }
+    }
+  ],
   "stitched_tables": [
     {
       "table_id": "stitch_p1_to_p2_t0",
-      "source_pages": [1, 2],
-      "caption": "Table 1. Illustrative ablation summary across pages.",
-      "headers": ["Model", "Metric A (%)", "Metric B (%)"],
+      "source_pages": [
+        1,
+        2
+      ],
+      "physical_anchors": [
+        {
+          "page": 1,
+          "physical_page_id": "pdfobj:101",
+          "table_index": 0,
+          "bbox": [
+            60.0,
+            570,
+            520.0,
+            730
+          ]
+        },
+        {
+          "page": 2,
+          "physical_page_id": "pdfobj:102",
+          "table_index": 0,
+          "bbox": [
+            60.0,
+            70,
+            520.0,
+            230
+          ]
+        }
+      ],
+      "caption": "Table 1. Sample data",
+      "header_rows": [
+        [
+          "Model",
+          "Score",
+          "Time"
+        ]
+      ],
       "rows": [
-        ["Baseline", "81.2", "79.4"],
-        ["Proposed", "88.5", "87.1"]
+        [
+          "Alpha",
+          "81.2",
+          "11.2"
+        ],
+        [
+          "Beta",
+          "88.5",
+          "9.4"
+        ]
       ],
       "cells": [
-        {"row": 0, "col": 0, "rowspan": 1, "colspan": 1, "text": "Model", "is_header": true, "header_path": ["Model"], "sources": [{"page": 1, "row": 0, "col": 0}], "span_unresolved": false},
-        {"row": 0, "col": 1, "rowspan": 1, "colspan": 1, "text": "Metric A (%)", "is_header": true, "header_path": ["Metric A (%)"], "sources": [{"page": 1, "row": 0, "col": 1}], "span_unresolved": false},
-        {"row": 0, "col": 2, "rowspan": 1, "colspan": 1, "text": "Metric B (%)", "is_header": true, "header_path": ["Metric B (%)"], "sources": [{"page": 1, "row": 0, "col": 2}], "span_unresolved": false},
-        {"row": 1, "col": 0, "rowspan": 1, "colspan": 1, "text": "Baseline", "is_header": false, "header_path": ["Model"], "sources": [{"page": 1, "row": 1, "col": 0}], "span_unresolved": false},
-        {"row": 1, "col": 1, "rowspan": 1, "colspan": 1, "text": "81.2", "is_header": false, "header_path": ["Metric A (%)"], "sources": [{"page": 1, "row": 1, "col": 1}], "span_unresolved": false},
-        {"row": 1, "col": 2, "rowspan": 1, "colspan": 1, "text": "79.4", "is_header": false, "header_path": ["Metric B (%)"], "sources": [{"page": 1, "row": 1, "col": 2}], "span_unresolved": false},
-        {"row": 2, "col": 0, "rowspan": 1, "colspan": 1, "text": "Proposed", "is_header": false, "header_path": ["Model"], "sources": [{"page": 2, "row": 1, "col": 0}], "span_unresolved": false},
-        {"row": 2, "col": 1, "rowspan": 1, "colspan": 1, "text": "88.5", "is_header": false, "header_path": ["Metric A (%)"], "sources": [{"page": 2, "row": 1, "col": 1}], "span_unresolved": false},
-        {"row": 2, "col": 2, "rowspan": 1, "colspan": 1, "text": "87.1", "is_header": false, "header_path": ["Metric B (%)"], "sources": [{"page": 2, "row": 1, "col": 2}], "span_unresolved": false}
+        {
+          "row": 0,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Model"
+          ],
+          "raw_text": "Model",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                62.0,
+                571.0,
+                198.0,
+                649.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 0,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Score"
+          ],
+          "raw_text": "Score",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                222.0,
+                571.0,
+                358.0,
+                649.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 0,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Time"
+          ],
+          "raw_text": "Time",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                382.0,
+                571.0,
+                518.0,
+                649.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 1,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Model"
+          ],
+          "raw_text": "Alpha",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                62.0,
+                651.0,
+                198.0,
+                729.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 1,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Score"
+          ],
+          "raw_text": "81.2",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                222.0,
+                651.0,
+                358.0,
+                729.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 1,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Time"
+          ],
+          "raw_text": "11.2",
+          "sources": [
+            {
+              "page": 1,
+              "physical_page_id": "pdfobj:101",
+              "bbox": [
+                382.0,
+                651.0,
+                518.0,
+                729.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 2,
+          "column": 0,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Model"
+          ],
+          "raw_text": "Beta",
+          "sources": [
+            {
+              "page": 2,
+              "physical_page_id": "pdfobj:102",
+              "bbox": [
+                62.0,
+                151.0,
+                198.0,
+                229.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 2,
+          "column": 1,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Score"
+          ],
+          "raw_text": "88.5",
+          "sources": [
+            {
+              "page": 2,
+              "physical_page_id": "pdfobj:102",
+              "bbox": [
+                222.0,
+                151.0,
+                358.0,
+                229.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        },
+        {
+          "row": 2,
+          "column": 2,
+          "rowspan": 1,
+          "colspan": 1,
+          "header_path": [
+            "Time"
+          ],
+          "raw_text": "9.4",
+          "sources": [
+            {
+              "page": 2,
+              "physical_page_id": "pdfobj:102",
+              "bbox": [
+                382.0,
+                151.0,
+                518.0,
+                229.0
+              ]
+            }
+          ],
+          "span_evidence": "cell_grid_alignment",
+          "verification_state": "NATIVE_UNVERIFIED"
+        }
       ],
-      "html": "<table><thead><tr><th>Model</th><th>Metric A (%)</th><th>Metric B (%)</th></tr></thead><tbody><tr><td>Baseline</td><td>81.2</td><td>79.4</td></tr><tr><td>Proposed</td><td>88.5</td><td>87.1</td></tr></tbody></table>",
-      "html_roundtrip_ok": true,
+      "spans": [],
+      "span_unresolved": false,
+      "html": "<table><thead><tr><th>Model</th><th>Score</th><th>Time</th></tr></thead><tbody><tr><td>Alpha</td><td>81.2</td><td>11.2</td></tr><tr><td>Beta</td><td>88.5</td><td>9.4</td></tr></tbody></table>",
+      "merged_row_count": 3,
+      "header_row_count": 1,
+      "column_count": 3,
       "duplicate_header_rows_removed": 1,
-      "stitch_audit": {
-        "removed_duplicate_rows": [
-          {"page": 2, "row_index": 0, "cells": ["Model", "Metric A (%)", "Metric B (%)"]}
-        ]
+      "post_checks_passed": true,
+      "column_map": [
+        {
+          "prev_col_index": 0,
+          "next_col_index": 0,
+          "prev_header": "Model",
+          "next_header": "Model",
+          "data_type": "text",
+          "unit": null,
+          "x_iou": 1.0
+        },
+        {
+          "prev_col_index": 1,
+          "next_col_index": 1,
+          "prev_header": "Score",
+          "next_header": "Score",
+          "data_type": "numeric",
+          "unit": null,
+          "x_iou": 1.0
+        },
+        {
+          "prev_col_index": 2,
+          "next_col_index": 2,
+          "prev_header": "Time",
+          "next_header": "Time",
+          "data_type": "numeric",
+          "unit": null,
+          "x_iou": 1.0
+        }
+      ],
+      "inherited_basis": {
+        "caption": "Table 1. Sample data",
+        "caption_source_page": 1,
+        "table_label": "table 1",
+        "table_label_source_page": 1,
+        "section_title": null,
+        "section_source_page": null,
+        "unit": null,
+        "unit_source_page": null,
+        "header_source_page": 1,
+        "evidence_snippets": {
+          "caption": "Table 1. Sample data",
+          "table_label": "table 1"
+        }
       },
-      "post_checks_passed": true
+      "grits": {
+        "grits_top": 0.8,
+        "grits_con": 0.8,
+        "rows_a": 3,
+        "cols_a": 3,
+        "rows_b": 2,
+        "cols_b": 3
+      },
+      "row_provenance": [
+        {
+          "merged_row_index": 0,
+          "source_page": 1,
+          "physical_page_id": "pdfobj:101",
+          "source_table_index": 0,
+          "source_row_index": 0,
+          "row_bbox": [
+            62.0,
+            571.0,
+            518.0,
+            649.0
+          ]
+        },
+        {
+          "merged_row_index": 1,
+          "source_page": 1,
+          "physical_page_id": "pdfobj:101",
+          "source_table_index": 0,
+          "source_row_index": 1,
+          "row_bbox": [
+            62.0,
+            651.0,
+            518.0,
+            729.0
+          ]
+        },
+        {
+          "merged_row_index": 2,
+          "source_page": 2,
+          "physical_page_id": "pdfobj:102",
+          "source_table_index": 0,
+          "source_row_index": 1,
+          "row_bbox": [
+            62.0,
+            151.0,
+            518.0,
+            229.0
+          ]
+        }
+      ],
+      "stitch_audit": {
+        "column_mapping": [
+          0,
+          1,
+          2
+        ],
+        "removed_duplicate_rows": [
+          {
+            "source_page": 2,
+            "physical_page_id": "pdfobj:102",
+            "source_row_index": 0,
+            "matched_header_row_index": 0,
+            "cells": [
+              "Model",
+              "Score",
+              "Time"
+            ],
+            "source_bbox": [
+              62.0,
+              71.0,
+              518.0,
+              149.0
+            ]
+          }
+        ],
+        "conservation_passed": true,
+        "post_checks": [
+          {
+            "name": "row_and_value_conservation",
+            "passed": true,
+            "detail": "rows=3/3, numeric_tokens=4/4"
+          },
+          {
+            "name": "provable_duplicate_header_removal_only",
+            "passed": true,
+            "detail": "removed 1 duplicate header row(s)"
+          },
+          {
+            "name": "ordered_semantic_key_col_map",
+            "passed": true,
+            "detail": "cols=3, bijective=True"
+          },
+          {
+            "name": "physical_page_and_bbox_provenance",
+            "passed": true,
+            "detail": "traced_rows=3/3, missing_bbox=False"
+          },
+          {
+            "name": "evidenced_caption_and_unit_inheritance",
+            "passed": true,
+            "detail": "caption@1, section@None, unit@None, html_rt=True"
+          }
+        ]
+      }
+    }
+  ],
+  "stitch_decisions": [
+    {
+      "prev_page": 1,
+      "next_page": 2,
+      "prev_table_index": 0,
+      "next_table_index": 0,
+      "prev_physical_page_id": "pdfobj:101",
+      "next_physical_page_id": "pdfobj:102",
+      "prev_bbox": [
+        60.0,
+        570,
+        520.0,
+        730
+      ],
+      "next_bbox": [
+        60.0,
+        70,
+        520.0,
+        230
+      ],
+      "feature_scores": [
+        {
+          "name": "prev_bottom_near_end",
+          "passed": true,
+          "score": 1,
+          "value": 0.9125,
+          "threshold": 0.68,
+          "detail": "prev_bottom_y=0.9125"
+        },
+        {
+          "name": "next_top_near_start",
+          "passed": true,
+          "score": 1,
+          "value": 0.0875,
+          "threshold": 0.3,
+          "detail": "next_top_y=0.0875"
+        },
+        {
+          "name": "column_x_alignment",
+          "passed": true,
+          "score": 1,
+          "value": 1.0,
+          "threshold": 0.75,
+          "detail": "min_x_iou=1.0000"
+        },
+        {
+          "name": "grid_structure",
+          "passed": true,
+          "score": 1,
+          "value": 3.0,
+          "threshold": 1.0,
+          "detail": "effective_cols prev=3 next=3"
+        },
+        {
+          "name": "header_semantics",
+          "passed": true,
+          "score": 1,
+          "value": 1.0,
+          "threshold": 0.8,
+          "detail": "header_jaccard=1.0000"
+        },
+        {
+          "name": "column_basis_signature",
+          "passed": true,
+          "score": 1,
+          "value": 1.0,
+          "threshold": 0.85,
+          "detail": "col_sig_rate=1.0000"
+        },
+        {
+          "name": "section_provenance",
+          "passed": true,
+          "score": 1,
+          "value": 1.0,
+          "threshold": 1.0,
+          "detail": "same_section=True, anchor=True"
+        },
+        {
+          "name": "continuation_row_evidence",
+          "passed": true,
+          "score": 1,
+          "value": 1.0,
+          "threshold": 0.8,
+          "detail": "explicit_continuation_marker"
+        }
+      ],
+      "total_score": 8,
+      "confidence": "high",
+      "hard_cutoffs": [],
+      "post_checks": [
+        {
+          "name": "row_and_value_conservation",
+          "passed": true,
+          "detail": "rows=3/3, numeric_tokens=4/4"
+        },
+        {
+          "name": "provable_duplicate_header_removal_only",
+          "passed": true,
+          "detail": "removed 1 duplicate header row(s)"
+        },
+        {
+          "name": "ordered_semantic_key_col_map",
+          "passed": true,
+          "detail": "cols=3, bijective=True"
+        },
+        {
+          "name": "physical_page_and_bbox_provenance",
+          "passed": true,
+          "detail": "traced_rows=3/3, missing_bbox=False"
+        },
+        {
+          "name": "evidenced_caption_and_unit_inheritance",
+          "passed": true,
+          "detail": "caption@1, section@None, unit@None, html_rt=True"
+        }
+      ],
+      "post_checks_passed": true,
+      "merged": true,
+      "duplicate_header_rows_removed": 1,
+      "column_map": [
+        {
+          "prev_col_index": 0,
+          "next_col_index": 0,
+          "prev_header": "Model",
+          "next_header": "Model",
+          "data_type": "text",
+          "unit": null,
+          "x_iou": 1.0
+        },
+        {
+          "prev_col_index": 1,
+          "next_col_index": 1,
+          "prev_header": "Score",
+          "next_header": "Score",
+          "data_type": "numeric",
+          "unit": null,
+          "x_iou": 1.0
+        },
+        {
+          "prev_col_index": 2,
+          "next_col_index": 2,
+          "prev_header": "Time",
+          "next_header": "Time",
+          "data_type": "numeric",
+          "unit": null,
+          "x_iou": 1.0
+        }
+      ],
+      "inherited_basis": {
+        "caption": "Table 1. Sample data",
+        "caption_source_page": 1,
+        "table_label": "table 1",
+        "table_label_source_page": 1,
+        "section_title": null,
+        "section_source_page": null,
+        "unit": null,
+        "unit_source_page": null,
+        "header_source_page": 1,
+        "evidence_snippets": {
+          "caption": "Table 1. Sample data",
+          "table_label": "table 1"
+        }
+      },
+      "grits": {
+        "grits_top": 0.8,
+        "grits_con": 0.8,
+        "rows_a": 3,
+        "cols_a": 3,
+        "rows_b": 2,
+        "cols_b": 3
+      }
+    }
+  ],
+  "footnotes": [],
+  "captions": [
+    {
+      "block_id": "p1_cap",
+      "page": 1,
+      "physical_page_id": "pdfobj:101",
+      "bbox": [
+        60,
+        545,
+        400,
+        562
+      ],
+      "reading_order": 0,
+      "text": "Table 1. Sample data",
+      "raw_text": "Table 1. Sample data",
+      "normalized_text": null,
+      "avg_font_size": 10.0,
+      "is_bold": false,
+      "role": "caption",
+      "extraction_method": "synthetic",
+      "confidence": null,
+      "verification_state": "INCONCLUSIVE_SHORT_BLOCK",
+      "health_status": "healthy",
+      "health_detail": "",
+      "section_path": []
+    },
+    {
+      "block_id": "p2_cap",
+      "page": 2,
+      "physical_page_id": "pdfobj:102",
+      "bbox": [
+        60,
+        45,
+        400,
+        62
+      ],
+      "reading_order": 0,
+      "text": "Table 1 (continued)",
+      "raw_text": "Table 1 (continued)",
+      "normalized_text": null,
+      "avg_font_size": 10.0,
+      "is_bold": false,
+      "role": "caption",
+      "extraction_method": "synthetic",
+      "confidence": null,
+      "verification_state": "INCONCLUSIVE_SHORT_BLOCK",
+      "health_status": "healthy",
+      "health_detail": "",
+      "section_path": []
+    }
+  ],
+  "formulas": [],
+  "relations": [
+    {
+      "type": "caption_of",
+      "source_id": "p1_cap",
+      "target_id": "stitch_p1_to_p2_t0",
+      "page": 1
+    },
+    {
+      "type": "caption_of",
+      "source_id": "p2_cap",
+      "target_id": "stitch_p1_to_p2_t0",
+      "page": 2
     }
   ],
   "ocr_shadow": [],
-  "execution": {
-    "soft_timeout_seconds": 600.0,
-    "hard_timeout_seconds": 720.0,
-    "final_reserve_seconds": 45.0,
-    "model_requests": 0,
-    "reading_order_uncertain": false,
-    "skipped_budget": false,
-    "content_sha256": "illustrative-non-real-sha256"
+  "markdown": "<!-- block:p1_cap page:1 physical_page_id:pdfobj:101 bbox:60.0,545.0,400.0,562.0 method:synthetic -->\nTable 1. Sample data\n\n<!-- block:stitch_p1_to_p2_t0 pages:1-2 coordinate_space:PDF_TOP_LEFT_POINTS -->\n[pages 1..2 | stitch_p1_to_p2_t0]\n| Model | Score | Time |\n| --- | --- | --- |\n| Alpha | 81.2 | 11.2 |\n| Beta | 88.5 | 9.4 |\n\n<!-- block:p2_cap page:2 physical_page_id:pdfobj:102 bbox:60.0,45.0,400.0,62.0 method:synthetic -->\nTable 1 (continued)",
+  "contract_validation": {
+    "pending_fields": [],
+    "errors": [],
+    "required_fields_present": true
   },
-  "markdown": "# 1. Introduction\n\n<!-- block:p1_b01 page=1 bbox=[72.0,96.0,290.0,184.0] method=pdfplumber_layout -->\nIllustrative scientific prose preserving μmol/L, ±0.02, and 10⁻⁶.\n\n# 2. Results\n\n<!-- block:p2_b07 page=2 bbox=[310.0,520.0,524.0,562.0] method=pdfplumber_layout -->\n> [!WARNING] Quarantined block `p2_b07` on p.2 (`font_encoding_corrupted`, bbox=(310.0,520.0,524.0,562.0)): raw broken glyphs isolated.\n"
+  "execution": {
+    "model_requests": 0,
+    "elapsed_seconds": 0,
+    "thresholds_snapshot": {
+      "prev_bottom_y_min": 0.68,
+      "next_top_y_max": 0.3,
+      "column_x_iou_min": 0.75,
+      "column_x_containment_min": 0.85,
+      "header_jaccard_min": 0.8,
+      "column_signature_match_min": 0.85,
+      "continuation_row_match_min": 0.8,
+      "high_confidence_score": 8,
+      "low_confidence_min_score": 6,
+      "max_ocr_pages": 8,
+      "max_ocr_regions": 12,
+      "max_model_requests": 64
+    },
+    "token_budget": {
+      "estimated_total_tokens": 216,
+      "estimation_kind": "deterministic_heuristic_no_model_tokenizer",
+      "response_token_limit": 16384,
+      "exceeds_single_response_budget": false,
+      "chunks": [
+        {
+          "chunk_id": 1,
+          "start_char": 0,
+          "end_char": 450,
+          "estimated_tokens": 216,
+          "block_count": 3
+        }
+      ]
+    },
+    "config_hash": "865d315dc60c4785bd287ac816fc559a65371fb7ae6aeb9bb350a081d85d5ef9",
+    "content_sha256": "d175fe79cbae1b1ebccaba1f600f2ad69f0f34989c5368ddb0fc52e06c5e8650"
+  },
+  "_comment": "Synthetic schema example only. Values are illustrative and unrelated to evaluation."
 }

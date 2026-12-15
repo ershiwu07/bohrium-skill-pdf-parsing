@@ -488,6 +488,7 @@ def test_multi_style_section_hierarchy_and_selective_ocr_budget(tmp_path: Path) 
     ocr_res = psp.run_selective_ocr_shadow(dummy_pdf, targets, engine=dummy)
     assert len(dummy.calls) == psp.MAX_OCR_PAGES
     assert all(r.promoted_to_verified is False for r in ocr_res)
+    assert sum(r.failure_reason == "SKIPPED_BUDGET" for r in ocr_res) == len(targets)-psp.MAX_OCR_PAGES
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +560,15 @@ def test_end_to_end_real_pdf_contract_and_preflight(tmp_path: Path) -> None:
 
     # Verify via verify_parse.py
     ok_res, errs, _ = vp.verify_result_payload(result, case_data=case_payload)
-    assert ok_res, f"Unexpected verification errors: {errs}"
+    assert not ok_res and "pending_answer:/custom_domain_notes" in errs
+    answer_path = tmp_path / "answers.json"
+    answer_path.write_text(json.dumps({"custom_domain_notes": {
+        "value": ["Proposed accuracy 89.4%"], "evidence": [tbl["table_id"] + ":2:1"]}}), encoding="utf8")
+    assert psp.main(["--case", str(case_path), "--out", str(out_path), "--no-ocr",
+                     "--answers", str(answer_path), "--brief"]) == 0
+    result = json.loads(out_path.read_text(encoding="utf8"))
+    assert result["custom_domain_notes"] == ["Proposed accuracy 89.4%"]
+    assert vp.verify_result_payload(result, case_data=case_payload)[0]
 
     # Verify corrupted PDF handling
     broken_pdf = tmp_path / "broken.pdf"
@@ -567,7 +576,8 @@ def test_end_to_end_real_pdf_contract_and_preflight(tmp_path: Path) -> None:
     broken_res = psp.parse_pdf_file(broken_pdf, case_id="broken-001", output_contract=case_payload["output_contract"], enable_ocr=False)
     assert broken_res["status"] == "unreadable_pdf"
     ok_broken, b_errs, _ = vp.verify_result_payload(broken_res, case_data={"case_id": "broken-001", "output_contract": case_payload["output_contract"]})
-    assert ok_broken, f"Broken PDF result failed contract check: {b_errs}"
+    assert not ok_broken and "pending_answer:/custom_domain_notes" in b_errs
+    assert not broken_res["blocks"] and broken_res["uncertainty"]
 
     # Verify silent corruption rejection counterexample
     tampered = json.loads(json.dumps(result))
@@ -845,7 +855,7 @@ def test_tables_v2_cell_matrix_html_same_page_stitch_and_gates(tmp_path: Path) -
             psp.TextBlock("b1", 1, "pdf-page-000001", (50.0, 80.0, 280.0, 180.0), "1. Experiments"),
             psp.TextBlock("c1", 1, "pdf-page-000001", (50.0, 495.0, 280.0, 515.0), "Table 2. Cross-column table.", role="caption"),
         ),
-        tables=(t_left, t_right),
+        tables=psp._deduplicate_overlapping_tables((t_left, t_right)),
     )
     res = psp.run_parsing_pipeline_on_layouts([pg], case_id="tbl-v2")
     structure_obj = psp.build_structure_payload(res)
@@ -871,9 +881,13 @@ def test_tables_v2_cell_matrix_html_same_page_stitch_and_gates(tmp_path: Path) -
     assert not ok_md_bad
     assert any("markdown_missing_block_anchor" in e for e in errs_md_bad)
 
-    # Counterexample 2: model_requests > 4 rejected
+    # Separate the efficiency target from the competition limit.
     bad_req = json.loads(json.dumps(res))
-    bad_req["execution"]["model_requests"] = 5
+    for count in (5, 64):
+        bad_req["execution"]["model_requests"] = count
+        valid, _, warnings = vp.verify_result_payload(bad_req)
+        assert valid and f"above_request_target:{count}" in warnings
+    bad_req["execution"]["model_requests"] = 65
     ok_req_bad, errs_req_bad, _ = vp.verify_result_payload(bad_req)
     assert not ok_req_bad
     assert any("model_requests_exceeded" in e for e in errs_req_bad)
@@ -1701,3 +1715,267 @@ def test_v25_figure_region_filter_and_counterexamples() -> None:
 
 
 
+
+
+# v2.6 regression tests exercise public interfaces and production ordering.
+def _sample_result():
+    return json.loads((REPO_ROOT / "references/illustrative_example.json").read_text(encoding="utf8"))
+
+
+@pytest.mark.parametrize("change", [
+    "sidecars", "page", "bbox", "order", "confidence", "sources", "html",
+    "duplicate_anchor", "cell", "stitch", "ocr", "empty_markdown",
+])
+def test_verifier_rejects_mutated_delivery(change):
+    result = _sample_result()
+    sidecars = {}
+    block = result["blocks"][0]
+    table = result["tables"][0]
+    if change == "sidecars":
+        sidecars.update(structure=psp.build_structure_payload(result), markdown=result["markdown"])
+        result.update(blocks=[], tables=[], markdown="")
+    elif change == "page":
+        result["markdown"] = result["markdown"].replace("page:1 ", "page:999 ")
+    elif change == "bbox":
+        block.pop("bbox")
+    elif change == "order":
+        block.pop("reading_order")
+    elif change == "confidence":
+        block["confidence"] = .99
+    elif change == "sources":
+        result["sources"].clear()
+    elif change == "html":
+        table["html"] = table["html"].replace("Score", "Speed")
+    elif change == "duplicate_anchor":
+        result["markdown"] += result["markdown"]
+    elif change == "cell":
+        table["cells"][0]["raw_text"] = "lost"
+    elif change == "stitch":
+        result["stitched_tables"][0]["stitch_audit"]["removed_duplicate_rows"].clear()
+    elif change == "ocr":
+        result["ocr_shadow"] = [{"promoted_to_verified": False, "page": 1, "boxes": [{"bbox": [2,3,1,0]}]}]
+    elif change == "empty_markdown":
+        result["markdown"] = ""
+    # Prove the semantic check works even with a newly calculated hash.
+    result["execution"]["content_sha256"] = psp._compute_content_sha256(result)
+    assert not vp.verify_result_payload(result, **sidecars)[0]
+
+
+def test_html_preserves_positions_and_duplicates():
+    rows = [["a", "b", "a"]]
+    assert psp._verify_html_table_roundtrip(psp._table_to_html([], rows), rows)
+    assert not psp._verify_html_table_roundtrip(psp._table_to_html([], [["a", "a", "b"]]), rows)
+
+
+def test_cli_nested_answers_and_strict_projection(tmp_path, capsys):
+    case_path = tmp_path / "case.json"
+    pdf = tmp_path / "有 空格.pdf"
+    pdf.write_bytes(_build_minimal_pdf([_pdf_text("F1", 10, 50, 600, "There were zero losses and no failures.")]))
+    schema = {"type": "object", "additionalProperties": False, "required": ["case_id", "comparison"],
+              "properties": {"case_id": {"type": "integer"}, "comparison": {"type": "object",
+                  "required": ["loss", "failed"], "properties": {"loss": {"type":"number","minimum":0},
+                                                               "failed":{"type":"boolean"}}}}}
+    case = {"case_id": 31, "inputs": {"pdf": pdf.name}, "output_contract": schema}
+    case_path.write_text(json.dumps(case), encoding="utf-8-sig")
+    out, work = tmp_path / "output.json", tmp_path / "work"
+    args = ["--case", str(case_path), "--out", str(out), "--work-dir", str(work), "--no-ocr", "--brief"]
+    assert psp.main(args) == 1
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["next_action"] == "PATCH" and receipt["pending_fields"] == ["comparison"]
+    assert json.loads(out.read_text(encoding="utf8")) == {"case_id":31,"comparison":{}}
+    struct = json.loads((work / "structure.json").read_text(encoding="utf8"))
+    bid = struct["blocks"][0]["block_id"]
+    answer_file = tmp_path / "answers.json"
+    for refs, loss, ok in [(["missing"], 0, False), ([bid], -1, False), ([bid], 0, True)]:
+        answers = {"comparison": {"value":{"loss":loss,"failed":False}, "evidence":refs}}
+        answer_file.write_text(json.dumps(answers), encoding="utf8")
+        assert psp.main(args + ["--answers", str(answer_file)]) == (0 if ok else 1)
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["next_action"] == ("FINAL" if ok else "PATCH")
+    delivered = json.loads(out.read_text(encoding="utf8"))
+    assert delivered["comparison"] == {"loss":0,"failed":False}
+    assert set(delivered) == {"case_id","comparison"}
+    struct = json.loads((work / "structure.json").read_text(encoding="utf8"))
+    assert struct["canonical"]["modifications"][0]["evidence"] == [bid]
+    delivered["comparison"]["loss"] = 123
+    assert not vp.verify_result_payload(delivered, structure=struct, case_data=case)[0]
+
+
+def test_missing_scientific_values_are_not_zero():
+    spec = {"properties":{"amount":{"type":"number"},"positive":{"type":"boolean"},
+                          "summary":{"type":"array","minItems":1}},
+            "required_fields":["amount"],"required":["positive","summary"]}
+    r = psp.apply_output_contract(_sample_result(), spec)
+    assert r["amount"] is None and r["positive"] is None
+    assert set(r["contract_validation"]["pending_fields"]) == {"amount","positive","summary"}
+    assert not vp.verify_result_payload(r, case_data={"case_id":r["case_id"],"output_contract":spec})[0]
+
+
+@pytest.mark.parametrize("width,gap", [(600, 15), (740, 18), (500, 11)])
+def test_gutter_from_repeated_whitespace_keeps_wide_title(width, gap):
+    mid = width / 2
+    words = [psp.WordBox("Wide title", (50,40,width-50,60),16,True)]
+    for i in range(4):
+        y = 100 + i * 12
+        words.extend([psp.WordBox("Left", (40,y,mid-gap/2,y+10)),
+                      psp.WordBox("Right", (mid+gap/2,y,width-40,y+10))])
+    blocks = psp._group_words_to_blocks(words, page=1,physical_page_id="p",page_width=width,
+                                        page_height=800,extraction_method="synthetic")
+    assert [b.text for b in blocks] == ["Wide title", "Left\n"*3+"Left", "Right\n"*3+"Right"]
+
+
+def test_caption_competition_and_cross_column_guard():
+    from dataclasses import replace
+    source = _make_table_snapshot(1,y0=80,y1=160,rows=[("A","B","C"),("x","1","2")])
+    tables = (replace(source,bbox=(40,80,270,160)), replace(source,bbox=(40,189,270,269),table_index=1))
+    blocks = tuple(psp.TextBlock(str(i),1,"pdfobj:101",box,caption,role="caption")
+                   for i,(box,caption) in enumerate([((40,170,270,186),"Table 1. First"),
+                     ((40,280,270,300),"Table 2. Second"),((320,60,550,78),"Table 3. Neighbour")]))
+    pg = psp.PageLayout(1,"pdfobj:101",600,800,blocks=blocks,tables=tables)
+    assigned = psp._assign_captions(pg)
+    assert [t.caption_id for t in assigned.tables] == ["0","1"]
+    assert [r["target_id"] for r in psp.build_document_relations([assigned])] == ["p1_t0","p1_t1"]
+    assert not psp._find_caption_and_body_context(tables[0].bbox,1,blocks[-1:],800)[0]
+
+
+def test_chinese_caption_and_reference_boundaries():
+    for caption in ("表1实验条件","续表2","图3流程","Table 5. Values"):
+        assert psp._CAPTION_RE.match(caption)
+    for prose in ("表1显示显著差异", "Table 3 shows the scores", "Figure 4 compares two methods"):
+        assert not psp._CAPTION_RE.match(prose)
+
+
+def test_glyph_isolation_and_single_replacement_warning():
+    lines = tuple(psp.TextLine(text,(60,y,500,y+10),10) for y,text in [
+        (100,"Healthy prose before the measurement."),(112,"(cid:80)(cid:81)"),
+        (124,"Healthy prose after the measurement."),(136,"One isolated replacement character \ufffd in a long sentence.")])
+    b = psp.TextBlock("a",1,"p",(60,100,500,146),"\n".join(l.text for l in lines),lines=lines)
+    r = psp.run_parsing_pipeline_on_layouts([psp.PageLayout(1,"p",600,800,blocks=(b,))])
+    assert "before" in r["markdown"] and "after" in r["markdown"] and "(cid:" not in r["markdown"]
+    ok, _, warnings = vp.verify_result_payload(r)
+    assert ok and warnings and r["status"] != "ok"
+
+
+def test_borderless_caption_requires_alignment():
+    caption = psp.TextBlock("caption",1,"p",(80,148,250,159),"Table 1: Inventory",role="caption")
+    for offset, expected in [(0,1),(18,0)]:
+        words = []
+        for i in range(4):
+            y = 100 + i*12
+            words.extend([psp.WordBox("Item",(70,y,115,y+10)),
+                          psp.WordBox("Value",(170+offset*i,y,210+offset*i,y+10))])
+        pg = psp.PageLayout(1,"p",600,800,blocks=(caption,),words=tuple(words))
+        result = psp.run_parsing_pipeline_on_layouts([pg])
+        assert len(result["tables"]) == expected
+        if expected:
+            assert len(result["tables"][0]["rows"]) == 4
+
+
+def test_empty_batch_and_multiple_pdf_input(tmp_path):
+    assert ep.main(["--pdf-dir", str(tmp_path)]) != 0
+    with pytest.raises(ValueError,match="ambiguous_pdf"):
+        psp._resolve_pdf_from_case({"files":["one.pdf","two.pdf"]},tmp_path/"case.json")
+
+
+def test_expired_cli_replaces_stale_output(tmp_path, capsys):
+    out = tmp_path / "result.json"
+    out.write_text('{"status":"ok"}')
+    f = tmp_path / "sample.pdf"
+    f.write_bytes(_build_minimal_pdf([_pdf_text("F1",10,60,600,"Visible content")]))
+    assert psp.main(["--pdf",str(f),"--out",str(out),"--brief","--hard-timeout","0"]) != 0
+    assert json.loads(capsys.readouterr().out)["next_action"] == "FINAL_LIMITED"
+    assert json.loads(out.read_text(encoding="utf8"))["status"] == "skipped_budget"
+
+
+def test_table_fact_is_not_a_full_text_search():
+    result = _sample_result()
+    check = {"caption_prefix": "Table 1.", "page":2, "row_key":"Beta", "header":["Score"], "value":"88.5"}
+    assert ep.check_table_fact(result, check)
+    for k, v in [("page",1),("row_key","Alpha"),("header",["Time"]),("caption_prefix","Table 2.")]:
+        assert not ep.check_table_fact(result, {**check, k:v})
+
+
+def test_hidden_table_glyph_is_masked_in_every_rendering():
+    t = _make_table_snapshot(1, y0=130, y1=230, rows=[("Model","Value","Time"),("Base","(cid:8)","2")])
+    pg = psp.PageLayout(1,t.physical_page_id,600,800,tables=(t,))
+    r = psp.run_parsing_pipeline_on_layouts([pg])
+    assert "(cid:" not in r["markdown"] and "(cid:" not in json.dumps(r["tables"])
+    assert r["tables"][0]["rows"][0][1] == "[unreadable]"
+    assert r["status"] != "ok" and vp.verify_result_payload(r)[0]
+
+
+def test_middle_vertical_content_survives_and_margin_stamp_does_not():
+    for degree in (90,270):
+        pg = psp.PageLayout(1,"p",600,800,blocks=(
+            psp.TextBlock("vert",1,"p",(300,100,320,360),"Measurements at 20 degrees",rotation=degree),
+            psp.TextBlock("side",1,"p",(10,100,20,360),"Running stamp",rotation=degree)))
+        r = psp.run_parsing_pipeline_on_layouts([pg])
+        assert [b["block_id"] for b in r["blocks"]] == ["vert"]
+        assert [b["block_id"] for b in r["noise_blocks"]] == ["side"]
+
+
+def test_backend_priority_and_runtime_fallback(monkeypatch):
+    calls = []
+    def primary(*a,**kw):
+        calls.append("primary")
+        raise RuntimeError("failed")
+    def fallback(*a,**kw):
+        calls.append("fallback")
+        return (),()
+    monkeypatch.setattr(psp.importlib.util,"find_spec",lambda name:True)
+    monkeypatch.setattr(psp,"_extract_pages_with_pdfplumber",primary)
+    monkeypatch.setattr(psp,"_extract_pages_with_fitz",fallback)
+    errors = []
+    psp.extract_pdf_pages(Path("unused"),failures=errors)
+    assert calls == ["primary","fallback"] and errors == ["pdfplumber:RuntimeError"]
+    with pytest.raises(RuntimeError):
+        psp.extract_pdf_pages(Path("unused"),backend="pdfplumber")
+
+
+def test_no_false_recovery_when_all_ocr_times_out(tmp_path):
+    class Timeout:
+        name = "stub"
+        def is_available(self):
+            return True
+        def recognize(self, path, page, **kwargs):
+            return psp.OcrPage(page, "", failure_reason="ocr_timeout", engine_name=self.name)
+    pg = psp.PageLayout(1,"p",600,800,images=(psp.ImageRegion("img",1,"p",(60,60,540,720)),))
+    r = psp.run_parsing_pipeline_on_layouts([pg], pdf_path=tmp_path/"dummy.pdf", ocr_engine=Timeout())
+    assert r["status"] == "no_verified_findings"
+    assert r["coverage"]["pages_failed"] == 1 and r["scan_coverage"]["failed_pages"] == [1]
+
+
+def test_fitz_word_boundary_uses_typography_not_label_names():
+    def label(left, right, size=7, y=12):
+        spans = [{"text": left, "size": 10, "origin": (0, 10)},
+                 {"text": right, "size": size, "origin": (20, y), "bbox": (20, 0, 42, 15)}]
+        return psp._fitz_word_label(left + right, spans, 0, 42)
+
+    assert label("Model", "small") == "Model small"
+    assert label("ABC", "XL") == "ABC XL"
+    assert label("CO", "2") == "CO2"
+    assert label("Bio", "Chem", size=10) == "BioChem"
+    assert label("Lab", "Net", y=10) == "LabNet"
+
+
+def test_answers_must_target_requested_domain_fields(tmp_path, capsys):
+    pdf = tmp_path / "input.pdf"
+    pdf.write_bytes(_build_minimal_pdf([_pdf_text("F1", 10, 50, 600, "Method A outperformed method B.")]))
+    case = tmp_path / "case.json"
+    case.write_text(json.dumps({"pdf": pdf.name, "output_contract": {"summary": "", "blocks": []}}))
+    out = tmp_path / "result.json"
+    answers = tmp_path / "answers.json"
+    args = ["--case", str(case), "--out", str(out), "--brief", "--no-ocr"]
+    assert psp.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["next_action"] == "FINAL"
+    block = json.loads(out.read_text("utf8"))["blocks"][0]
+    for key in ("summry", "blocks", "summary"):
+        answers.write_text(json.dumps({key: {"value": block["text"], "evidence": [block["block_id"]]}}))
+        valid = key == "summary"
+        assert psp.main(args + ["--answers", str(answers)]) == (0 if valid else 2)
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["next_action"] == ("FINAL" if valid else "REPAIR")
+        if valid:
+            assert json.loads(out.read_text("utf8"))["summary"] == block["text"]
+        else:
+            assert receipt["blocking"] == ["invalid_answer_fields:" + key]

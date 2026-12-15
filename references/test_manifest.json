@@ -4,26 +4,30 @@
     {
       "id": "S01",
       "source": "arXiv:1512.03385",
+      "sha256": "1e0651b6810ecba34a3dbc5b5b0209226f889004607c1f203540a48d64e5a93a",
       "url": "https://arxiv.org/pdf/1512.03385",
       "layout_traits": ["double_column", "wide_figures", "booktabs_tables", "dense_formulas"]
     },
     {
       "id": "S02",
       "source": "SIGMOD2019-demo-duckdb",
+      "sha256": "43fd71e165449dfce26f3e15b7c6452ac6c7f3bbedfaac41fd30949bb4bbbd9a",
       "url": "https://duckdb.org/pdf/SIGMOD2019-demo-duckdb.pdf",
-      "layout_traits": ["double_column", "acm_format", "code_snippets", "lightweight_smoke"]
+      "layout_traits": ["double_column", "acm_format", "code_snippets", "borderless_aligned_table"]
     },
     {
       "id": "S03",
       "source": "arXiv:1706.03762",
+      "sha256": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697",
       "url": "https://arxiv.org/pdf/1706.03762",
       "layout_traits": ["single_column", "attention_figures", "footnotes", "mathematical_symbols"]
     },
     {
       "id": "S04",
       "source": "arXiv:1810.04805",
+      "sha256": "5692a5514787a8c6727b4ff3b726a3385798bc68e12138d1d4af83947e2acf6e",
       "url": "https://arxiv.org/pdf/1810.04805",
-      "layout_traits": ["double_column", "spanning_headers", "multi_page_tables"]
+      "layout_traits": ["double_column", "spanning_headers", "grouped_headers"]
     },
     {
       "id": "S05",

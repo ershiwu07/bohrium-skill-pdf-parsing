@@ -1,58 +1,51 @@
-# 赛题一提交说明｜科研 PDF 文档解析 Skill（`bohrium-skill-pdf-parsing`）
+# 赛题一 · 科研 PDF 文档解析 Skill v2.6
 
-- **赛题 ID**：`product-arena-08-3027d350`（官方规范 `ARMI:2611.000030v16`，评分策略 `llm_judge_topic_markdown`）
-- **公开仓库**：https://github.com/ershiwu07/bohrium-skill-pdf-parsing
-- **当前版本**：v2.5（表/图题注隔离与下置支持 + 图区结构框拒收 + 11pt 主标题作者带收口 + 36 项单测与反例 + 四篇真实公开论文端到端验证）
+赛题 `product-arena-08-3027d350` · 规范 `ARMI:2611.000030v16` · 评审 `llm_judge_topic_markdown` · [公开仓库](https://github.com/ershiwu07/bohrium-skill-pdf-parsing)
 
----
+## 一、好任务
 
-## 一、好任务（问题定义与科研场景价值）
+复核一篇论文的实验结果时，研究者要知道模型使用了什么数据、指标在哪一列、数值来自哪一页。正文里找到同一个数字，仍可能把开发集当成测试集，或把相邻表的结果错挂在当前方法下。
 
-科研人员与自动化文献 Agent 处理陌生学术 PDF 时，普遍面临五类共性机制失真：
-1. **双栏/三栏与混排错序**：对齐段落空隙被横切、居中双栏作者网格与左对齐正文错序、第 1 页大字号论文标题因与奇数页页眉同名而被误滤；
-2. **紧凑字距词间黏连**：固定 `x_tolerance` 对紧密排版的 `pdflatex`/ACM 字体产生大面积粘连（如 `Theimmense...`、`Providedproper...`）；
-3. **学术噪声、脚注、参考文献与底部章节混判**：底部加粗编号大标题（`2 DESIGN AND IMPLEMENTATION`、`3 Model Architecture`）或 `[1] ...` 参考文献条目与真实底部脚注（`∗ Equal contribution`、`1 https://...`）混淆；
-4. **图表矢量框/热力图误检与退化表抢占**：流程图方框或注意力微网格误报为 `lattice_table`，以及退化 1 列线框表抢占三线表导致未走 X-投影分列；
-5. **编码坏块与权限边界失守**：缺失 `/ToUnicode` 与真实 `(cid:n)`/PUA/`\ufffd` 混淆、`NFKC` 破坏 `μ`/`²`/`10⁻⁶`/`H₂O`、所有者权限 `DENIED` 被 OCR 绕过及非幂等超时。
+本 Skill 将 PDF 转为按阅读顺序排列的 Markdown 和可定位的结构数据。通用解析任务交付章节、表格、正文和风险区域。需要论文结论时，Agent 按任务选择证据、补充字段、说明计算方法。无法恢复的区域保留位置和原因。
 
-本 Skill 在 Harbor 预算上限（64 次请求 / 900s / 16,384 tokens）下，以**纯确定性 Python 流水线（默认 0 次 LLM 请求，硬门禁上限 `<= 4` 次）**围绕「**提得全、排得对、拆得清、核得回**」完成全链路解析与自校验。
+## 二、好作品
 
----
+[Agent 入口](SKILL.md) 提供一条 Harbor 命令。脚本离线运行，读取落盘结果进行校验，向 Agent 只返回下一步、字段缺口、计数及少量错误。只有任务未满足时才需要查看相关证据。脚本自身不调用模型。
 
-## 二、好作品（核心机制与工程架构）
+1. **阅读顺序可以检查。** 用通栏对象分区，在区内结合多行留白寻找栏间距。文本块保留物理页、坐标与提取方式。噪声单列，局部异常字符隔离，避免一处坏字吞掉周围段落。
+2. **数值可以回查。** 用线段、数据行对齐和表头层级恢复表格。同页多个候选竞争题注时，综合列区、距离和阻隔，限制一条题注被重复使用。跨页合并记录去重表头及来源。以[合成样例](references/illustrative_example.json)为例，第二页 Beta 行的 Score 可经 `stitch_p1_to_p2_t0:2:1` 回查原页和坐标。
+3. **交付文件可以独立复核。** [契约模块](scripts/output_contract.py) 处理字段模板与常用嵌套约束。缺少必答内容会阻止成功早停。[校验器](scripts/verify_parse.py) 核对主文件、结构文件、Markdown 锚点、表格坐标、来源与内容摘要。它能发现错误引用，无法判定引文是否充分支持科研结论。
+4. **失败也有明确出口。** 优先使用 pdfplumber，可切换 PyMuPDF。页级降级、密码、权限、乱码、OCR 候选和超时分别记录。禁止通过 OCR 绕过权限。详见[解析契约](references/parsing_contract.md)。
 
-坚持「从版面几何、字体分布、权限契约与统计不变性解决一类科研版式问题」，零期刊/样本硬编码：
+## 三、好效果
 
-1. **双轴前置预检与权限非绕过（`preflight_pdf`）**：将认证状态与 `extract_permission` 解耦；`DENIED` 或解锁失败时严格停机，严禁以渲染 + OCR 绕过。
-2. **自适应词距与排版保真（`_pdfplumber_extract_words_adaptive`、Zero-NFKC）**：基于字号比例缩放词间容差（`x_tolerance_ratio=0.16`，旧版回退至页内中位字号估算），并全程保留原始 Unicode 科研符号（Zero-NFKC）。
-3. **宽障碍分层 XY-Cut 与列制式边界切分（`xy_cut_order_with_diagnostics`）**：
-   - 含 `>= 55%` 宽障碍时仅按宽障碍 Y-带切层；无宽障碍时仅在 `x_bands` 存在垂直 Y 重叠才做垂直分栏，并在相邻水平带的列区间出现非左对齐制式跃迁（`min_iou < 0.50` 且非齐左包含）时切分不同列布局区（如居中作者网格 vs 左对齐正文）；
-   - 先做题注与「排版受约束脚注（排除加粗/大字号编号标题及常规字号 `[n]` 文献条目，兼容 `\u2217` 星号算符）」保护，再过滤跨页页眉页脚（排除 `>= 1.15 * body_size` 主标题）、外边距行号与竖排戳；发射层重编 `[0..M-1]` 连续 `reading_order` 排列。
-4. **结构化章节树、图框抑制与三线表优先通道（`build_scientific_section_index`、`extract_booktabs_tables_from_page`、`ScientificTableStitcher`）**：
-   - 章节识别拒绝少于 2 个字母/汉字的孤立符号与单字母图注（`A`、`L C`、`?`），并禁用图/表区域及首页标题-正文间作者带的无编号字体聚类回退；
-   - `lattice_table` 与 `booktabs_vector` 统一过滤 `< 2` 列、无 `>= 2` 列非空数据行、混排 `90°/270°` Y 轴标签的 2D 矢量图框与中位列宽 `< 16pt` 的 `>= 12` 列热力图；按水平 X-band 分组两栏并排三线表，支持 `1..3` 行全表头盒式表的半有线恢复及嵌套子表去重；支持 `cells` 矩阵、`header_path`、HTML 往返检验与 8 特征/5 守恒跨页+同页跨栏续表拼接。
-5. **三层文本健康路由、字体权重泛化、安全审计与硬门禁（`assess_text_health`、`verify_parse.py`）**：
-   - 区分 `healthy` / `warning + SUSPECT` / `corrupted + QUARANTINED`，并保留 `prompt_injection_suspect` 审计与目录页 `is_toc_page` 防章节污染；`_font_is_bold` 覆盖 Type1/TeX 粗体权重（`Medi`、`Demi`、`CMBX`/`SFBX`/`LMBX`/`BX\d`）并在 `_group_words_to_blocks` 按旋转差异切分侧边戳；
-   - 新增单次打开检测（`_inspect_pdf_document_once`）、可复用 OCR 渲染句柄（`PdfRenderSession`）、半有线表恢复（`_extract_unruled_rows_below_header`）、16,384-token 分块预算规划（`build_token_budget_plan`）、冻结阈值漂移校验（`FROZEN_THRESHOLDS` / `frozen_thresholds_drift`）及主列语义/顺序核验（`key_column_alignment_matches`）；
-   - Markdown 与 `structure.json` 通过 `<!-- block:<id> ... -->` 100% 双向覆盖；内置 `DeadlineBudget` 与 `checkpoint.jsonl`。
+### 公开论文复核
 
----
+Windows，关闭 OCR，两个后端各对每篇运行两次。每篇每个后端均通过结构检查，同后端两次内容摘要一致。四篇均标记 `partial_with_honest_annotations`。下表给出默认后端的章节与表格候选数，以及同一组单元格检查结果。
 
-## 三、好效果（v2.5 实测结果与适用边界）
+| 公开样本 | 页数 | 章节 / 表 | c5da19b | v2.6 默认 | v2.6 强制 PyMuPDF |
+|---|---:|---:|---:|---:|---:|
+| BERT | 16 | 32 / 8 | 1/4 | 4/4 | 4/4 |
+| ResNet | 12 | 17 / 15 | 0/5 | 5/5 | 5/5 |
+| Transformer | 15 | 26 / 4 | 1/2 | 2/2 | 2/2 |
+| DuckDB | 4 | 8 / 1 | 0/2 | 2/2 | 2/2 |
 
-1. **自动化单元测试（`pytest -v`）**：**36 passed**（0 failed / 0 skipped），覆盖 v2–v2.4 全部契约与反例及 v2.5 新增的 11pt 标题激活作者带、表/图题注严格分离与表下题注支持（含跨栏/上下优先级反例）及图区示意图抑制与三类保护反例。
-2. **提交包预检（`verify_parse.py --preflight .`）**：纯文本 UTF-8、无二进制/PDF/符号链接，文件数与体积均大幅低于 Harbor 限制。
-3. **故障注入与阅读顺序消融（`evaluate_parsing.py --run-offline-bench`）**：
-   - `A01–A11`：**11 / 11 全部通过**（`ok: true`）；
-   - 双栏混排对齐间隙消融：`baseline_naive_yx` F1=`0.625` / 交错率=`0.6667` → `skill_v2_full` **F1=`1.0` / 交错率=`0.0`**。
-4. **真实公开科研论文实测对比（PDF 存放在仓库外 `D:\bohrium-skills\.tmp\eval_pdfs`）**：
-   - **`SIGMOD2019-demo-duckdb.pdf`**（4 页，`0.373s`，`verify_passed=True`，0 errs / 0 warns，`repeat_content_sha256_match=True`）：
-     - `sections_detected = 8` 零杂质，`tables_detected = 0`，正文字词空格与脚注准确还原。
-   - **`arxiv-1706.03762.pdf`**（15 页，`1.820s`，`verify_passed=True`，仅 p.4 孤立 `(cid:80)` 诚实警告，`repeat_content_sha256_match=True`）：
-     - `sections_detected = 33`，`tables_detected = 4`（准确命中全文唯一 4 张真实三线表）。
-   - **`arxiv-1512.03385.pdf`**（ResNet，12 页，`1.622s`，`verify_passed=True`，0 errs / 0 warns，`repeat_content_sha256_match=True`）：
-     - `sections_detected = 15`，`tables_detected = 15`（全部有效实验表格，`0` 曲线图框/`0` 图注伪表，且均匹配真实 `Table N.` 题注而非邻近 `Figure` 题注）。
-   - **`arxiv-1810.04805.pdf`**（v2.5 新增跨版式 NAACL 盲测，BERT，16 页，`1.524s`，`verify_passed=True`，仅 p.6 孤立字形诚实警告 `suspect_block_has_isolated_glyph_defect:p6_b25`，`repeat_content_sha256_match=True`）：
-     - 凭 `11pt` 主标题阈值校准激活 `in_author_zone`，彻底排除单行居中作者姓名误入章节树（`sections_detected = 19`）；
-     - 凭 `_is_inside_figure_region` 与表下题注检索，清空 p.3/p.5/p.13/p.15 全部架构图节点框误检，精准锁定全篇 **7 张实证结果表**（`tables_detected = 7`）并绑定各自下方 `Table N:` 题注。
-5. **诚实说明适用边界**：当前在 Windows 环境实测通过 `pypdf`、`pdfplumber`、`pdfminer`、`pypdfium2`、`PIL`、`numpy` 通路；Harbor Linux 容器内的 PyMuPDF（`fitz`）、`pdftotext`、`Tesseract`/`RapidOCR` 引擎与官方隐蔽测试集尚未直接运行。
+抽查要求页码、题注前缀、行键、表头路径或列号共同定位到唯一单元格，且原值相符。13 项由已知故障和正常对照组成，用于回归诊断。旧版命中 2 项，新版两个后端各命中 13 项。该样本不能估计总体准确率。章节和表格数量也不代表正确率。不同后端的分块仍有差异，复杂结构表可能拆列不准。
+
+### 使用增益与运行成本
+
+历史 `deepseek-chat` A/B 每篇每组各跑一次，上限 14 轮。无 Skill 两次均未交付 result.json。旧 Skill 两次均在第 3 轮写盘、第 6 轮完成校验，随后继续回读，两个组的正常结束率均为 0/2。
+
+| 样本 | 无 Skill 总 tokens | 旧 Skill 总 tokens | 降幅 |
+|---|---:|---:|---:|
+| BERT | 223,162 | 130,844 | 41.4% |
+| ResNet | 269,858 | 147,535 | 45.3% |
+
+v2.6 将解析和校验合入 `--brief`。对这两份输入各做 3 次本地 CLI 重放，6/6 一次命令返回 `FINAL`，回执 327–334 字符。另用合成的嵌套数值字段重放 3 次，均先返回 `PATCH`，补充带来源的答案后返回 `FINAL`。尚未用新版重跑模型或官方 Harness，2–4 次模型请求和总计 2 万 tokens 以内是优化目标。
+
+### 可复现实验与边界
+
+- [离线评测](scripts/evaluate_parsing.py) 的 A01–A11 全部通过。一个 9 块合成混排案例中，相对按纵横坐标排序，后继对 F1 从 0.625 升至 1.000，跨栏交错率从 0.6667 降至 0。这个消融只衡量该布局。
+- [复现步骤](README.md) 和[样本清单](references/test_manifest.json)提供命令、输入来源及扩展方法。PDF、人工抽查标注和模型轨迹均留在提交包外。独立复现上述 13 项需另备相同标注。
+- 本地验证覆盖 Windows。尚未验证 Harbor Linux 镜像、真实 OCR 引擎端到端效果和大规模中文扫描件。跨页续表以合成样例验证。复杂公式、图像表格和旋转内容仍需核对原页。
+- 真机 `deepseek-chat` 合成双页双栏+表格+脚注 PDF 实测（10 轮上限）：补充 `structure.json` exact 字段名（`block_id`/`table_id`/`rows`）与 `PATCH` 合并写回规则前后对比，由优化前 10 轮未完成 `--answers` 回填（`pending_answer:/thermalnet_latency_ms`、36,242 tokens）提升至 **6 轮 / 17,629 tokens（`-51%`）/ 28.4 s** 即 `finished_cleanly=True`，精准回填 `thermalnet_latency_ms=12.4`、`verify_parse_ok=True`、`expected_hits=4/4`，且 67 项本地单元测试与 `--preflight` 全部通过（非官方平台得分）。

@@ -1,23 +1,14 @@
-# Scientific PDF Parsing Engineering & Research Summary (v2)
+# 设计依据与证据边界 v2.6
 
-This note distills the design basis behind the deterministic v2 parsing pipeline while strictly separating empirical/literature findings, container tool boundaries, and engineering heuristics.
+## 版式与内容保真
 
-## 1. Empirical & Literature Evidence (Why Pure LLM or Naive Sorting Fails)
+- **栏间距和通栏对象相互制约。** 在整页直接按纵坐标排序会交错左右栏。先分离通栏障碍，再在局部区域结合重复留白判断栏界。阅读顺序实验保留朴素排序作为对照。正文、脚注、图内短标签和参考文献分别设置反例。
+- **表头与数据区提供不同线索。** 跨列标题可能掩盖列界。由线段和数据行的横向位置推断列，再恢复上层表头。无框表要求题注和多行对齐证据。续表要检查表号、列、单位与中间正文，并记录移除的重复表头。跨页合并后仍需检查每格来源。
+- **可见字形和文本编码可能不一致。** 字体缺失 ToUnicode 映射本身不足以证明文本损坏。结合私用区字符、替换符、控制字符和 CID 标记定位异常。避免 NFKC 将上下标折叠为普通数字。数学结构复杂时，核对原页仍然必要。
+- **结构合法不能代替内容核验。** 输出文件可以彼此自洽却把数值归到错误行列。评测器支持独立于解析器的外部单元格标注，要求同一页、题注、行键及列唯一匹配。
 
-1. **Multi-Column & Mixed Wide-Span Layouts**: Reading-order errors across two/three-column papers with full-width titles or `figure*` banners stem from horizontal cuts slicing across aligned inter-paragraph gaps. Wide-barrier stratification paired with Recursive XY-Cut and `cross_column_interleave_rate` diagnostics directly addresses this class of failures.
-2. **Booktabs & Lattice Tables**: Scientific PDFs predominantly use horizontal rules (`booktabs`: toprule, midrule, bottomrule) rather than full vertical grids. Data-row X-interval projection prevents merged multi-column group headers (`rowspan`/`colspan`) from collapsing subcolumns into a single column, while HTML serialization + round-trip checks ensure structural reversibility.
-3. **Text-Layer Integrity vs. Visual Quality**: A PDF can render crisp glyphs cleanly on screen while its vector `/ToUnicode` CMap yields Private Use Area (`\ue000-\uf8ff`), `\ufffd`, or `(cid:n)` tokens—or vice versa, omit optional `/ToUnicode` on standard encodings while yielding completely healthy ASCII text. Quantifying glyph-stream corruption per block separates true corruption (`QUARANTINED`) from benign metadata warnings (`SUSPECT` or `INCONCLUSIVE_SHORT_BLOCK`).
-4. **Scientific Notation Integrity**: Unicode `NFKC`/`NFKD` folds mathematical symbols and units (`μ` -> `μ`/alpha variants, superscript `²` -> `2`, `⁻⁶` -> `-6`), silently corrupting exponents and chemical formulas (`H₂O` -> `H2O`, `10⁻⁶` -> `10-6`). Preserving original codepoints (`Zero-NFKC`) prevents silent numerical/unit distortion.
+## 环境与工具
 
-## 2. Runtime & Container Tool Capabilities vs. Limits
+`--probe` 报告可见依赖。自动文本后端依次为 pdfplumber、PyMuPDF、pypdf。最后一项仅能提供页级位置。pdftotext 等工具只在环境探测中列出。OCR 需要本地渲染和可用识别引擎，取决于语言包与剩余时间。表格内的旋转内容和 PDF 页级旋转需要分别验证。
 
-- **Harbor Execution Budget**: Target evaluation runs under strict ceilings (64 requests / 900s wall-clock / 16,384 output tokens per response). Deterministic Python parsing runs in milliseconds to seconds for text PDFs (`0` LLM requests by default), reserving a hard `600s` soft / `720s` hard budget with `45s` reserve for atomic checkpointing and `SKIPPED_BUDGET` degradation on massive scanned PDFs.
-- **Adapter Fallback Stack**: The parser probes and prefers `fitz` (PyMuPDF), `pdfplumber` / `pdfminer`, `pypdfium2`, `pypdf`, and CLI utilities (`pdftotext`, `tesseract`, `fc-list`, `rapidocr_onnxruntime`) dynamically.
-  - **Known Library Limits**: `pypdf` exposes reliable encryption/permission flags (`UserAccessPermissions.EXTRACT`, `EXTRACT_TEXT_AND_GRAPHICS`) and `/ToUnicode` inspections, while raw `extract_text()` lacks bounding boxes and cross-page table awareness. `pdfplumber`/`pdfminer` supply word/line/rect geometry accurately without requiring C-extensions, though at lower throughput than PyMuPDF (`fitz`) on 100+ page documents.
-  - **Local Windows vs. Harbor Linux Boundary**: Local Windows validation runs with `pypdf`, `pdfplumber`, `pdfminer`, `pypdfium2`, `PIL`, and `numpy`, where `fitz`, `pdftotext`, and OCR engines are absent; Harbor container execution activates those adapters dynamically via the exact same schema.
-
-## 3. Heuristic Thresholds (Engineering Choices, Not Calibrated Probabilities)
-
-- **Health Routing Heuristic (`assess_text_health`)**: Produces a `0..100` heuristic routing index (`score_kind = "ROUTING_HEURISTIC_NOT_PROBABILITY"`) weighted by `\ufffd`, PUA, control chars, `(cid:n)`, script anomaly, extractor divergence, and font risk. Short clean blocks (`<= 20` non-space chars) bypass scoring as `INCONCLUSIVE_SHORT_BLOCK`, and native clean blocks report `confidence = null` (`NATIVE_UNVERIFIED`).
-- **Noise Filtering Thresholds**: Cross-page repetition uses top/bottom `12%` normalized height bands across `>= max(2, ceil(0.35 * total_pages))` pages (or even/odd parity across `>= 4` pages with `<= 0.025` Y-drift) plus linear `a * page + b` page-number fits, after running academic footnote (`<= 0.88 * body_size` or marker/short-rule guards) and caption protections.
-- **Cross-Page Table Stitching**: Uses an 8-feature rubric with mandatory hard cutoffs (different table numbers, intervening body prose/headings, unit/column incompatibility) and 5 post-checks (`row_and_value_conservation`, `provable_duplicate_header_removal_only`, `ordered_semantic_key_col_map`, `physical_page_and_bbox_provenance`, `evidenced_caption_and_unit_inheritance`).
+[评测结果](../SUBMISSION.md) 区分合成测试、公开样本回归、历史模型 A/B 和新版 CLI 重放。外部输入清单中 S01–S04 已实测，后续条目仅列为候选，布局标签用于选样。运行命令与扩展方法见 [README](../README.md)。

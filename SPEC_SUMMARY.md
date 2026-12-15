@@ -22,7 +22,3 @@
 - 输入输出：读取 `/input/case.json` 与 `task.md`（直接收到原始 PDF，无预提取答案层），写入 `/app/output/result.json`（**必须完整保留原 `output_contract` 所有字段及 `case_id`**，并如实记录 `status`、`sources`、`uncertainty` 与修改记录）。
 - 容器预装工具：`scientific-python`、`pdf-text-tool`、`pdf-render-tool`、`ocr-tool`、`font-discovery`、`latex-compiler`、`office-renderer`、`browser-automation`。
 - 提交包红线：根目录须含 `SKILL.md`（合法 YAML frontmatter）、`SUBMISSION.md`（好任务/好作品/好效果）、`GITHUB_URL.txt`；仅允许 UTF-8 文本文件（≤ 50 文件、单文件 ≤ 500 KB、总量 ≤ 2 MB、无符号链接、**严禁提交任何 `.pdf` 等二进制文件**、无预制正式答案、无凭证）。
-
-## 只读参考路径
-- 总控规格与调研提示词：`C:\Users\28065\WPSDrive\1880354518\WPS云盘\竞赛\02-FIA-玻尔大赛Skill版\research-prompts\03-pdf-parse-bohrium-prompt.md`
-- FIA 可复用源码：`C:\Users\28065\WPSDrive\1880354518\WPS云盘\竞赛\02-FIA-玻尔大赛Skill版\backend\app\report\`（`document.py`、`table_stitch.py`、`pdf_cache.py`、`ocr.py`）
