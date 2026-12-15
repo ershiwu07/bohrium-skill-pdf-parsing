@@ -189,6 +189,15 @@ class PreflightReport:
 # ---------------------------------------------------------------------------
 
 _CID_TOKEN_RE = re.compile(r"\(cid:\d+\)|/gid\d+")
+_BOLD_FONT_RE = re.compile(
+    r"(?:bold|black|heavy|demi|semibold|semi-?bold|medi|cmbx|sfbx|lmbx|(?<![a-z])bx\d)",
+    re.IGNORECASE,
+)
+
+
+def _font_is_bold(font_name: str) -> bool:
+    """Detect bold/medium heading weights across Type1/TrueType/TeX font naming conventions."""
+    return bool(font_name and _BOLD_FONT_RE.search(font_name))
 _CAPTION_RE = re.compile(
     r"^\s*(?:Supplementary\s+)?(?:Figure|Fig\.?|Table|Tab\.?|Scheme|Algorithm|Listing|Chart|Box|图|表|附表|附图)"
     r"\s*[A-Za-z]?\d+(?:[.\-]\d+)*\b",
@@ -1557,20 +1566,41 @@ def extract_booktabs_tables_from_page(
     if not major_rules:
         return ()
 
-    # Group consecutive vertically compatible rules unless separated by prose/new caption
+    # Group vertically compatible rules per horizontal column/X-band so side-by-side two-column tables never shatter each other
     groups: list[list[tuple[float, float, float]]] = [[major_rules[0]]]
     for r in major_rules[1:]:
-        prev = groups[-1][-1]
-        dy = r[1] - prev[1]
-        x_cont = interval_containment((prev[0], prev[2]), (r[0], r[2]))
-        has_intervening_prose = any(
-            b.role == "body"
-            and prev[1] + 2.0 < b.bbox[1] < b.bbox[3] < r[1] - 2.0
-            and len(b.text.strip()) >= 80
-            for b in page_layout.blocks
-        )
-        if 4.0 <= dy <= 0.48 * h and x_cont >= 0.55 and not has_intervening_prose:
-            groups[-1].append(r)
+        best_grp: list[tuple[float, float, float]] | None = None
+        best_dy = float("inf")
+        for grp_cand in reversed(groups):
+            prev = grp_cand[-1]
+            dy = r[1] - prev[1]
+            if not (4.0 <= dy <= 0.48 * h):
+                continue
+            x_cont = interval_containment((prev[0], prev[2]), (r[0], r[2]))
+            if x_cont < 0.55:
+                continue
+            band_x0 = min(prev[0], r[0]) - 2.0
+            band_x1 = max(prev[2], r[2]) + 2.0
+            has_intervening_barrier = any(
+                (
+                    (
+                        b.role == "body"
+                        and len(b.text.strip()) >= 80
+                        and prev[1] + 2.0 < b.bbox[1] < b.bbox[3] < r[1] - 2.0
+                    )
+                    or (
+                        (b.role == "caption" or bool(_CAPTION_RE.match(b.text.strip())))
+                        and prev[1] - 1.0 <= b.bbox[1] < b.bbox[3] <= r[1] + 1.0
+                    )
+                )
+                and _interval_overlap(band_x0, band_x1, b.bbox[0], b.bbox[2]) >= 0.35 * max(1.0, b.bbox[2] - b.bbox[0])
+                for b in page_layout.blocks
+            )
+            if not has_intervening_barrier and dy < best_dy:
+                best_dy = dy
+                best_grp = grp_cand
+        if best_grp is not None:
+            best_grp.append(r)
         else:
             groups.append([r])
 
@@ -1595,6 +1625,12 @@ def extract_booktabs_tables_from_page(
         ):
             continue
 
+        caption_blocks = [
+            b for b in page_layout.blocks
+            if (b.role == "caption" or _CAPTION_RE.match(b.text.strip()))
+            and _interval_overlap(cand_bbox[0], cand_bbox[2], b.bbox[0], b.bbox[2]) > 0.0
+            and _interval_overlap(cand_bbox[1] - 2.0, cand_bbox[3] + 2.0, b.bbox[1], b.bbox[3]) > 0.0
+        ]
         table_words = [
             wb for wb in words
             if wb.bbox[0] >= cand_bbox[0] - 4.0
@@ -1602,7 +1638,22 @@ def extract_booktabs_tables_from_page(
             and wb.bbox[1] >= cand_bbox[1] - 2.0
             and wb.bbox[3] <= cand_bbox[3] + 2.0
         ]
-        vis_lines = _cluster_words_into_lines(table_words)
+        vis_lines = []
+        for ln in _cluster_words_into_lines(table_words):
+            ln_txt = " ".join(wb.text for wb in ln).strip()
+            if _CAPTION_RE.match(ln_txt):
+                continue
+            ly_mid = sum((wb.bbox[1] + wb.bbox[3]) / 2.0 for wb in ln) / len(ln)
+            lx0 = min(wb.bbox[0] for wb in ln)
+            lx1 = max(wb.bbox[2] for wb in ln)
+            in_cap_block = any(
+                cb.bbox[1] - 1.5 <= ly_mid <= cb.bbox[3] + 1.5
+                and _interval_overlap(lx0, lx1, cb.bbox[0], cb.bbox[2]) >= 0.5 * max(1.0, lx1 - lx0)
+                for cb in caption_blocks
+            )
+            if in_cap_block:
+                continue
+            vis_lines.append(ln)
         if len(vis_lines) < 2:
             continue
 
@@ -1698,6 +1749,32 @@ def extract_booktabs_tables_from_page(
             cells.append(tuple(row_vals))
             cell_boxes.append(tuple(row_bxs))
 
+        data_slice = cells[header_idx_end:] if header_idx_end < len(cells) else cells
+        if not any(sum(1 for c in row if clean_cell(c)) >= 2 for row in data_slice):
+            # Reject single-column prose/caption bands accidentally spanned by horizontal rules
+            continue
+
+        snap_cand = TableSnapshot(
+            page=page_layout.page,
+            physical_page_id=page_layout.physical_page_id,
+            bbox=cand_bbox,
+            columns=col_boxes,
+            cells=tuple(cells),
+            cell_boxes=tuple(cell_boxes),
+            page_width=w,
+            page_height=h,
+            extraction_method="booktabs_vector",
+            header_row_count_hint=header_idx_end if mid_y is not None else None,
+        )
+        _, chk_data_rows, _ = _extract_header_and_data_rows(snap_cand, tuple(range(n_cols)))
+        if any(sum(1 for c in row if clean_cell(c)) >= 2 for row in chk_data_rows):
+            if _is_mixed_orientation_plot_box(cand_bbox, words, page_width=w):
+                # Reject 2D vector plot frames whose Y-axis labels are rotated 90/270 deg next to upright ticks/legends
+                continue
+        else:
+            # Reject header-only rule fragments with zero >=2-column data rows
+            continue
+
         caption, table_label, unit_hint, text_above, section_text, body_above, body_below = (
             _find_caption_and_body_context(cand_bbox, page_layout.page, page_layout.blocks, h)
         )
@@ -1727,6 +1804,64 @@ def extract_booktabs_tables_from_page(
         next_table_idx += 1
 
     return tuple(snapshots)
+
+
+def _is_mixed_orientation_plot_box(
+    tb: BBox,
+    page_words: Sequence[WordBox],
+    *,
+    page_width: float = 0.0,
+) -> bool:
+    """Detect 2D vector plot frames mixing rotated axis labels (inside or along Y-axis) with upright tick/legend text."""
+    rot_words = 0
+    upright_words = 0
+    margin_guard = 0.05 * page_width if page_width > 0.0 else 0.0
+    for wb in page_words:
+        cx = (wb.bbox[0] + wb.bbox[2]) / 2.0
+        cy = (wb.bbox[1] + wb.bbox[3]) / 2.0
+        if abs(wb.rotation) in (90, 270):
+            in_box = (tb[0] - 2.0 <= cx <= tb[2] + 2.0 and tb[1] - 2.0 <= cy <= tb[3] + 2.0)
+            on_y_axis = (
+                wb.bbox[0] >= margin_guard
+                and tb[0] - 22.0 <= wb.bbox[2] <= tb[0] + 2.0
+                and tb[1] <= cy <= tb[3]
+            )
+            if in_box or on_y_axis:
+                rot_words += 1
+        elif tb[0] - 2.0 <= cx <= tb[2] + 2.0 and tb[1] - 2.0 <= cy <= tb[3] + 2.0:
+            upright_words += 1
+    total = rot_words + upright_words
+    return rot_words >= 1 and upright_words >= 2 and total > 0 and (rot_words / total) < 0.70
+
+
+def _deduplicate_overlapping_tables(tables: Sequence[TableSnapshot]) -> tuple[TableSnapshot, ...]:
+    """Keep the most informative table when nested or partial sub-boxes overlap >= 65% of the smaller bbox."""
+    if len(tables) <= 1:
+        return tuple(tables)
+
+    def _score(t: TableSnapshot) -> tuple[int, int, float]:
+        non_empty = sum(1 for r in t.cells for c in r if clean_cell(c))
+        area = max(1.0, (t.bbox[2] - t.bbox[0]) * (t.bbox[3] - t.bbox[1]))
+        return (non_empty, len(t.cells) * max(1, len(t.columns)), area)
+
+    kept: list[TableSnapshot] = []
+    for cand in sorted(tables, key=_score, reverse=True):
+        c_area = max(1.0, (cand.bbox[2] - cand.bbox[0]) * (cand.bbox[3] - cand.bbox[1]))
+        overlaps_kept = False
+        for k in kept:
+            k_area = max(1.0, (k.bbox[2] - k.bbox[0]) * (k.bbox[3] - k.bbox[1]))
+            inter = (
+                _interval_overlap(cand.bbox[0], cand.bbox[2], k.bbox[0], k.bbox[2])
+                * _interval_overlap(cand.bbox[1], cand.bbox[3], k.bbox[1], k.bbox[3])
+            )
+            if (inter / min(c_area, k_area)) >= 0.65:
+                overlaps_kept = True
+                break
+        if not overlaps_kept:
+            kept.append(cand)
+
+    kept.sort(key=lambda t: (t.bbox[1], t.bbox[0]))
+    return tuple(dataclasses.replace(t, table_index=i) for i, t in enumerate(kept))
 
 
 def _extract_unruled_rows_below_header(
@@ -4384,7 +4519,10 @@ def _group_words_to_blocks(
     for ln in vis_lines:
         seg_start = 0
         for i in range(len(ln) - 1):
-            if ln[i + 1].bbox[0] - ln[i].bbox[2] >= gutter_thresh:
+            if (
+                ln[i + 1].bbox[0] - ln[i].bbox[2] >= gutter_thresh
+                or abs(ln[i + 1].rotation - ln[i].rotation) > 15.0
+            ):
                 part = ln[seg_start : i + 1]
                 line_segments.append(_make_text_line(part))
                 seg_start = i + 1
@@ -4501,7 +4639,7 @@ def _extract_pages_with_fitz(path: Path, *, password: str = "") -> tuple[tuple[P
                         sb = tuple(float(v) for v in sp.get("bbox", (0, 0, 0, 0)))
                         flags = int(sp.get("flags", 0))
                         font_name = str(sp.get("font", ""))
-                        is_bold = bool(flags & 16) or ("bold" in font_name.lower())
+                        is_bold = bool(flags & 16) or _font_is_bold(font_name)
                         is_italic = bool(flags & 2) or ("italic" in font_name.lower())
                         orig = sp.get("origin")
                         spans.append(TextSpan(stxt, sb, float(sp.get("size", 10.0)), font_name, is_bold, is_italic, float(orig[1]) if orig else None))
@@ -4641,7 +4779,7 @@ def _extract_pages_with_pdfplumber(
             for w in raw_words:
                 fn = str(w.get("fontname", ""))
                 sz = float(w.get("size", 10.0))
-                is_bold = "bold" in fn.lower() or "black" in fn.lower()
+                is_bold = _font_is_bold(fn)
                 rot = 90.0 if w.get("upright") is False else 0.0
                 words.append(WordBox(str(w["text"]), (float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"])), sz, is_bold, rot))
 
@@ -4660,6 +4798,15 @@ def _extract_pages_with_pdfplumber(
                 ib = (float(img["x0"]), float(img["top"]), float(img["x1"]), float(img["bottom"]))
                 if ib[2] > ib[0] and ib[3] > ib[1]:
                     images.append(ImageRegion(f"p{idx:04d}-img{len(images)+1:04d}", idx, pid, ib))
+
+            pg_layout = PageLayout(
+                page=idx, physical_page_id=pid, width=pw, height=ph,
+                blocks=blocks, words=tuple(words), vector_lines=tuple(vlines),
+                images=tuple(images), raw_text=_pdfplumber_extract_text_adaptive(page),
+                extraction_method="pdfplumber_layout",
+                pdf_object_id=obj_id, rotation=int(getattr(page, "rotation", 0) or 0), font_risk=font_risks.get(idx, 0.0),
+            )
+            booktabs_pre = extract_booktabs_tables_from_page(pg_layout, existing_tables=())
 
             lattice_snaps: list[TableSnapshot] = []
             try:
@@ -4680,24 +4827,58 @@ def _extract_pages_with_pdfplumber(
                 if not raw_cells:
                     continue
                 tb = tuple(float(v) for v in tbl.bbox)
+                if _is_mixed_orientation_plot_box(tb, words, page_width=pw):
+                    # Reject 2D vector plot frames mixing rotated axis labels with upright ticks/legends
+                    continue
+                orig_area = max(1.0, (tb[2] - tb[0]) * (tb[3] - tb[1]))
+                if any(
+                    (
+                        (_interval_overlap(tb[0], tb[2], bt.bbox[0], bt.bbox[2])
+                         * _interval_overlap(tb[1], tb[3], bt.bbox[1], bt.bbox[3])) / orig_area
+                    ) >= 0.70
+                    and (len(bt.columns) > len(cols) or ((bt.bbox[2] - bt.bbox[0]) * (bt.bbox[3] - bt.bbox[1])) > 1.25 * orig_area)
+                    for bt in booktabs_pre
+                ):
+                    # Skip nested interior sub-boxes already spanned by a wider booktabs table
+                    continue
                 cboxes = tuple(
                     tuple(tuple(float(v) for v in box) if box is not None else None for box in row.cells)
                     for row in tbl.rows
                 )
                 ext_method = "lattice_table"
-                if len(raw_cells) == 1:
-                    if sum(1 for c in raw_cells[0] if clean_cell(c)) < 2:
+                header_hint: int | None = None
+                col_indices = tuple(range(len(cols)))
+                tentative = TableSnapshot(
+                    page=idx, physical_page_id=pid, bbox=tb, columns=cols,
+                    cells=tuple(tuple(c or "" for c in row) for row in raw_cells),
+                    page_width=pw, page_height=ph,
+                )
+                _, data_rows_chk, _ = _extract_header_and_data_rows(tentative, col_indices)
+                has_data_rows = any(sum(1 for c in r if clean_cell(c)) >= 2 for r in data_rows_chk)
+                if len(raw_cells) == 1 or (1 < len(raw_cells) <= 3 and not has_data_rows):
+                    if sum(1 for r in raw_cells for c in r if clean_cell(c)) < 2:
                         continue
-                    bottom_limit = float(found_tbls[tbl_idx + 1].bbox[1]) if (tbl_idx + 1 < len(found_tbls)) else ph
+                    later_tops = [
+                        float(ft.bbox[1])
+                        for ft in found_tbls[tbl_idx + 1:]
+                        if float(ft.bbox[1]) >= tb[3] - 1.0
+                        and _interval_overlap(tb[0], tb[2], float(ft.bbox[0]), float(ft.bbox[2])) > 0.0
+                    ]
+                    bottom_limit = min(later_tops) if later_tops else ph
                     unruled_rows, unruled_boxes, exp_y1 = _extract_unruled_rows_below_header(
                         words, tb, cols, bottom_limit, page_height=ph
                     )
                     if not unruled_rows:
                         continue
-                    raw_cells = [raw_cells[0]] + list(unruled_rows)
+                    header_hint = len(raw_cells)
+                    raw_cells = list(raw_cells) + list(unruled_rows)
                     cboxes = cboxes + unruled_boxes
                     tb = (tb[0], tb[1], tb[2], max(tb[3], exp_y1))
                     ext_method = "semi_ruled_table"
+                else:
+                    if not has_data_rows:
+                        # Drop empty/header-only or single-column legend lattice frames with no >=2-col data rows
+                        continue
                 total_cells = sum(len(r) for r in raw_cells)
                 non_empty_cells = sum(1 for r in raw_cells for c in r if clean_cell(c))
                 min_density = 0.35 if len(cols) >= 12 else 0.15
@@ -4712,20 +4893,13 @@ def _extract_pages_with_pdfplumber(
                         text_above=tabove, section_text=sabove, table_index=len(lattice_snaps),
                         caption=cap, table_label=tlbl, unit_hint=uhint,
                         extraction_method=ext_method,
-                        header_row_count_hint=1 if ext_method == "semi_ruled_table" else None,
+                        header_row_count_hint=header_hint,
                         body_text_below=b_below, body_text_above=b_above,
                     )
                 )
 
-            pg_layout = PageLayout(
-                page=idx, physical_page_id=pid, width=pw, height=ph,
-                blocks=blocks, words=tuple(words), vector_lines=tuple(vlines),
-                images=tuple(images), raw_text=_pdfplumber_extract_text_adaptive(page),
-                extraction_method="pdfplumber_layout",
-                pdf_object_id=obj_id, rotation=int(getattr(page, "rotation", 0) or 0), font_risk=font_risks.get(idx, 0.0),
-            )
-            booktabs = extract_booktabs_tables_from_page(pg_layout, existing_tables=lattice_snaps)
-            pages.append(dataclasses.replace(pg_layout, tables=tuple(lattice_snaps) + booktabs))
+            deduped_tables = _deduplicate_overlapping_tables(tuple(lattice_snaps) + booktabs_pre)
+            pages.append(dataclasses.replace(pg_layout, tables=deduped_tables))
     return tuple(pages), tuple(bookmarks)
 
 

@@ -1416,6 +1416,166 @@ def test_v23_frozen_thresholds_guard_and_key_column_alignment() -> None:
     assert any("key_column_semantic_mismatch" in c for c in sr_bad.decisions[0].hard_cutoffs)
 
 
+def test_font_is_bold_covers_heading_weights_and_rejects_regular() -> None:
+    for fn in (
+        "XORMUP+NimbusRomNo9L-Medi",
+        "CMBX12",
+        "SFBX1000",
+        "LMBX10",
+        "Helvetica-Bold",
+        "Times-Demi",
+        "Arial-SemiBold",
+    ):
+        assert psp._font_is_bold(fn) is True, fn
+    for reg_fn in (
+        "CCHXUK+NimbusRomNo9L-Regu",
+        "CMR10",
+        "Times-Roman",
+        "NimbusRomNo9L-ReguItal",
+        "",
+    ):
+        assert psp._font_is_bold(reg_fn) is False, reg_fn
+
+
+def test_is_mixed_orientation_plot_box_and_counterexamples() -> None:
+    tb = (120.0, 100.0, 300.0, 260.0)
+    upright_ticks = [
+        psp.WordBox("0", (130.0, 245.0, 138.0, 255.0), 8.0, False, 0.0),
+        psp.WordBox("20", (180.0, 245.0, 192.0, 255.0), 8.0, False, 0.0),
+        psp.WordBox("40", (240.0, 245.0, 252.0, 255.0), 8.0, False, 0.0),
+    ]
+    # 1. Mixed rotated word inside plot box
+    inside_rot = upright_ticks + [psp.WordBox("err", (125.0, 160.0, 132.0, 185.0), 8.0, False, 90.0)]
+    assert psp._is_mixed_orientation_plot_box(tb, inside_rot, page_width=600.0) is True
+
+    # 2. Rotated Y-axis label immediately adjacent left of plot frame
+    y_axis_rot = upright_ticks + [psp.WordBox("error", (105.0, 160.0, 114.0, 190.0), 8.0, False, 90.0)]
+    assert psp._is_mixed_orientation_plot_box(tb, y_axis_rot, page_width=600.0) is True
+
+    # 3. Counterexample: pure upright table near far-left margin watermark (< 5% page_width)
+    margin_stamp_only = upright_ticks + [psp.WordBox("X", (12.0, 160.0, 18.0, 175.0), 8.0, False, 90.0)]
+    assert psp._is_mixed_orientation_plot_box((40.0, 100.0, 280.0, 260.0), margin_stamp_only, page_width=600.0) is False
+
+    # 4. Counterexample: 100% rotated landscape table
+    landscape_only = [
+        psp.WordBox(f"col{i}", (140.0 + i * 25.0, 140.0, 152.0 + i * 25.0, 200.0), 9.0, False, 90.0)
+        for i in range(5)
+    ]
+    assert psp._is_mixed_orientation_plot_box(tb, landscape_only, page_width=600.0) is False
+
+
+def test_unruled_rows_below_multirow_header_and_table_dedup() -> None:
+    hdr_bbox = (50.0, 50.0, 260.0, 86.0)
+    col_boxes = ((50.0, 50.0, 150.0, 86.0), (160.0, 50.0, 260.0, 86.0))
+    data_words = [
+        psp.WordBox("ResNet-50", (60.0, 92.0, 115.0, 102.0), 9.0, False, 0.0),
+        psp.WordBox("76.2", (190.0, 92.0, 215.0, 102.0), 9.0, False, 0.0),
+        psp.WordBox("ResNet-101", (60.0, 106.0, 120.0, 116.0), 9.0, False, 0.0),
+        psp.WordBox("77.5", (190.0, 106.0, 215.0, 116.0), 9.0, False, 0.0),
+    ]
+    rows, boxes, y1 = psp._extract_unruled_rows_below_header(
+        data_words, hdr_bbox, col_boxes, 200.0, page_height=792.0
+    )
+    assert len(rows) == 2
+    assert rows[0] == ("ResNet-50", "76.2")
+    assert y1 > hdr_bbox[3]
+
+    # Counterexample: continuous prose line spanning box stops recovery cleanly
+    prose_words = [
+        psp.WordBox("This continuous explanatory prose paragraph spans cleanly across both columns without tabular separation.", (52.0, 92.0, 255.0, 102.0), 9.0, False, 0.0),
+    ]
+    empty_rows, _, _ = psp._extract_unruled_rows_below_header(
+        prose_words, hdr_bbox, col_boxes, 200.0, page_height=792.0
+    )
+    assert empty_rows == ()
+
+    # Deduplication keeps full table + separate sibling, drops nested partial sub-box
+    full_t = psp.TableSnapshot(
+        page=1, physical_page_id="pdf-page-000001", bbox=(50.0, 100.0, 450.0, 240.0),
+        columns=((50.0, 100.0, 150.0, 240.0), (150.0, 100.0, 250.0, 240.0), (250.0, 100.0, 350.0, 240.0), (350.0, 100.0, 450.0, 240.0)),
+        cells=(("H1", "H2", "H3", "H4"), ("A", "1", "2", "3"), ("B", "4", "5", "6")),
+        page_width=600.0, page_height=792.0, table_index=0,
+    )
+    sub_box = psp.TableSnapshot(
+        page=1, physical_page_id="pdf-page-000001", bbox=(120.0, 110.0, 300.0, 220.0),
+        columns=((120.0, 110.0, 210.0, 220.0), (210.0, 110.0, 300.0, 220.0)),
+        cells=(("H2", "H3"), ("1", "2")),
+        page_width=600.0, page_height=792.0, table_index=1,
+    )
+    sibling = psp.TableSnapshot(
+        page=1, physical_page_id="pdf-page-000001", bbox=(50.0, 300.0, 450.0, 420.0),
+        columns=((50.0, 300.0, 250.0, 420.0), (250.0, 300.0, 450.0, 420.0)),
+        cells=(("Metric", "Score"), ("Acc", "91.2")),
+        page_width=600.0, page_height=792.0, table_index=2,
+    )
+    deduped = psp._deduplicate_overlapping_tables((full_t, sub_box, sibling))
+    assert len(deduped) == 2
+    assert deduped[0].bbox == full_t.bbox and deduped[0].table_index == 0
+    assert deduped[1].bbox == sibling.bbox and deduped[1].table_index == 1
+
+
+def test_booktabs_ignores_caption_between_rules() -> None:
+    cap_line = psp.TextLine(
+        "Table 7. Object detection mAP (%) on PASCAL\ntest sets using Faster R-CNN.",
+        (52.0, 102.0, 295.0, 134.0), 9.0, False, False, 0.0, "NimbusRomNo9L-Regu", (),
+    )
+    cap_block = psp.TextBlock(
+        block_id="p1_b01", page=1, physical_page_id="pdf-page-000001",
+        bbox=(52.0, 102.0, 295.0, 134.0),
+        text="Table 7. Object detection mAP (%) on PASCAL\ntest sets using Faster R-CNN.",
+        lines=(cap_line,), role="caption", avg_font_size=9.0,
+    )
+    cap_words = (
+        psp.WordBox("Table", (52.0, 103.0, 78.0, 113.0), 9.0, False, 0.0),
+        psp.WordBox("7.", (81.0, 103.0, 90.0, 113.0), 9.0, False, 0.0),
+        psp.WordBox("Object", (94.0, 103.0, 125.0, 113.0), 9.0, False, 0.0),
+        psp.WordBox("detection", (130.0, 103.0, 175.0, 113.0), 9.0, False, 0.0),
+        psp.WordBox("mAP", (180.0, 103.0, 205.0, 113.0), 9.0, False, 0.0),
+        psp.WordBox("test", (52.0, 120.0, 72.0, 130.0), 9.0, False, 0.0),
+        psp.WordBox("sets", (76.0, 120.0, 98.0, 130.0), 9.0, False, 0.0),
+        psp.WordBox("baseline", (104.0, 120.0, 145.0, 130.0), 9.0, False, 0.0),
+    )
+    # (a) Caption sandwiched alone between two horizontal rules produces 0 fake tables
+    cap_only_pg = psp.PageLayout(
+        page=1, physical_page_id="pdf-page-000001", width=600.0, height=792.0,
+        blocks=(cap_block,),
+        words=cap_words,
+        vector_lines=(
+            psp.VectorLine(50.0, 100.0, 298.0, 100.0),
+            psp.VectorLine(50.0, 138.0, 298.0, 138.0),
+        ),
+        extraction_method="pdfplumber_layout",
+    )
+    assert psp.extract_booktabs_tables_from_page(cap_only_pg) == ()
+
+    # (b) Intervening caption between an earlier rule (y=100) and real table (y=160..222) splits rule groups
+    #     cleanly and preserves Table 7 caption on the real table
+    table_words = (
+        psp.WordBox("Method", (60.0, 164.0, 110.0, 174.0), 9.0, True, 0.0),
+        psp.WordBox("mAP", (210.0, 164.0, 240.0, 174.0), 9.0, True, 0.0),
+        psp.WordBox("Baseline", (60.0, 184.0, 112.0, 194.0), 9.0, False, 0.0),
+        psp.WordBox("70.4", (210.0, 184.0, 238.0, 194.0), 9.0, False, 0.0),
+        psp.WordBox("ResNet-101", (60.0, 202.0, 122.0, 212.0), 9.0, False, 0.0),
+        psp.WordBox("76.4", (210.0, 202.0, 238.0, 212.0), 9.0, False, 0.0),
+    )
+    vlines = (
+        psp.VectorLine(50.0, 100.0, 298.0, 100.0),
+        psp.VectorLine(50.0, 160.0, 298.0, 160.0),
+        psp.VectorLine(50.0, 178.0, 298.0, 178.0),
+        psp.VectorLine(50.0, 222.0, 298.0, 222.0),
+    )
+    pg = psp.PageLayout(
+        page=1, physical_page_id="pdf-page-000001", width=600.0, height=792.0,
+        blocks=(cap_block,), words=cap_words + table_words, vector_lines=vlines, extraction_method="pdfplumber_layout",
+    )
+    snaps = psp.extract_booktabs_tables_from_page(pg)
+    assert len(snaps) == 1
+    assert snaps[0].cells[0] == ("Method", "mAP")
+    assert snaps[0].cells[1] == ("Baseline", "70.4")
+    assert "Table 7" in snaps[0].caption
+
+
+
 
 
 

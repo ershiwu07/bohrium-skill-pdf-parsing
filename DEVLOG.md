@@ -1,5 +1,13 @@
 # DEVLOG — 赛题一：科研 PDF 文档解析 Skill
 
+## 2026-12-15｜v2.4：跨版式盲测泛化修复与三篇真实公开论文验证
+- 针对跨版式双栏盲测论文（`arxiv-1512.03385.pdf` / ResNet 12 页）暴露的 5 类共性机制缺陷完成统一修正（全程无任何期刊或论文特判）：
+  1. **Type1/TeX 粗体字体权重泛化（`_font_is_bold` / `_BOLD_FONT_RE`）**：扩展识别 `Medi`、`Demi`、`SemiBold`、`Black`、`Heavy` 与 `CMBX`/`SFBX`/`LMBX`/`BX\d` 等无 `Bold` 字样但用于标题的加粗权重（同步接入 `pdfplumber` 与 `fitz` 通道），并在 `_group_words_to_blocks` 对旋转差异 `> 15°` 的词强制分行切段，防止侧边竖排 arXiv 戳记前缀粘入首行编号标题；
+  2. **2D 矢量图框与旋转 Y 轴标签抑制（`_is_mixed_orientation_plot_box`）**：识别框内或左侧紧邻 Y 轴区（保留 5% 外边距守卫，排除 100% 竖排横置表格与纯正立表格）混排 `90°/270°` 坐标轴标签与正立刻度/图例的曲线图框，统一拦截其误检为 `lattice_table` 或 `booktabs_vector`；
+  3. **多行盒式表头半有线恢复、零数据行门禁与嵌套子表去重（`_deduplicate_overlapping_tables`）**：扩展 `1..3` 行全表头带框表走 `_extract_unruled_rows_below_header` 向下恢复（按同 X-band 下一真实表体限定 `bottom_limit`），提前跳过被更宽 `booktabs_vector` 覆盖 `>= 70%` 面积的内嵌子框，过滤无 `>= 2` 列非空数据行的图例/空表框架，并对重合 `>= 65%` 的表格按信息完整性择优去重；
+  4. **两栏并排三线表独立成组与图注隔断保护（`extract_booktabs_tables_from_page`）**：按水平 X-band 分组水平线防止左右双栏并排三线表相互打碎；将 `caption`/`_CAPTION_RE` 与长正文同样视为水平线成组隔断屏障，并剔除横线间的图注行及纯单列摘要行，消除“横线夹图注”伪表。
+- 新增 4 组机制与反例单元测试，`pytest -v` 扩至 **33 passed**（0 failed / 0 skipped）；在 ResNet（15 章节全召回、15 张有效表零曲线图/图注误检）、Transformer（`arxiv-1706.03762.pdf`，29 章节 / 4 表零回归）与 DuckDB（`SIGMOD2019-demo-duckdb.pdf`，8 章节 / 0 表零回归）三篇真实公开论文上全面验证通过。
+
 ## 2026-12-15｜v2.3：移植并科研泛化原 FIA 5 项进阶工程能力
 - 从 `backend/app/report/`（`pdf_cache.py` / `document.py` / `table_stitch.py`）移植并科研泛化 5 项通用机制（零财报硬编码）：
   1. **单次打开与共享渲染会话**：新增 `_inspect_pdf_document_once`（单次 `pypdf.PdfReader` 打开同时完成双轴预检、`/ToUnicode` 字体风险与书签抽取，实测 `open_calls == 1`）与线程安全 `PdfRenderSession`（OCR 多区域渲染复用同一 `pypdfium2` 句柄，且带 `_ACTIVE_HUNG_THREAD` 防死锁守卫）；
